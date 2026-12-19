@@ -20,7 +20,7 @@ read_setting() {
 }
 team=""
 bundle=""
-for path in "$PWD" "$HOME/Desktop/podsvetochka" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
+for path in "$PWD" "$HOME/Desktop/Luma-02" "$HOME/Desktop/podsvetochka" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
     file="$path/$project/project.pbxproj"
     [[ -f "$file" ]] || continue
     team=$(read_setting "$file" DEVELOPMENT_TEAM)
