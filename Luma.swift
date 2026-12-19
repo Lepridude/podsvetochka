@@ -172,19 +172,80 @@ private struct Preset: Identifiable, Codable {
     let level: Double
 }
 
+// The two samples are screen colors of the same patch of wall under different lighting.
+private struct WallPreview {
+    static let darkGreen = 0x193628
+    static let litGreen = 0x82C99C
+    private let ambient: SIMD3<Double>
+    private let reflected: SIMD3<Double>
+
+    init(unlit: Int, white: Int) {
+        let base = Self.linearRGB(unlit)
+        ambient = base
+        let delta = Self.linearRGB(white) - base
+        // A lamp can add light but cannot darken the room.
+        reflected = SIMD3(max(0, delta.x), max(0, delta.y), max(0, delta.z))
+    }
+
+    private static func linearRGB(_ hex: Int) -> SIMD3<Double> {
+        func component(_ shift: Int) -> Double {
+            let value = Double((hex >> shift) & 255) / 255
+            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return SIMD3(component(16), component(8), component(0))
+    }
+
+    static func sample(_ hex: Int) -> Color {
+        let rgb = linearRGB(hex)
+        return Color(.sRGBLinear, red: rgb.x, green: rgb.y, blue: rgb.z)
+    }
+
+    static func picker(_ value: Binding<Int>) -> Binding<Color> {
+        Binding(get: { sample(value.wrappedValue) }, set: { color in
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                  let rgb = UIColor(color).cgColor.converted(to: space, intent: .defaultIntent, options: nil)?.components,
+                  rgb.count >= 3 else { return }
+            func byte(_ i: Int) -> Int { Int((min(1, max(0, rgb[i])) * 255).rounded()) }
+            value.wrappedValue = (byte(0) << 16) | (byte(1) << 8) | byte(2)
+        })
+    }
+
+    func color(hue: Double, saturation: Double, level: Double) -> Color {
+        // Approximate the RGB controller as three independent linear PWM channels.
+        let lamp = UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        lamp.getRed(&r, green: &g, blue: &b, alpha: nil)
+        let drive = SIMD3(Double(r), Double(g), Double(b)) * (level / 100)
+        let rgb = ambient + reflected * drive
+        return Color(.sRGBLinear, red: rgb.x, green: rgb.y, blue: rgb.z)
+    }
+}
+
 struct Panel: View {
     @StateObject private var lights = Lights()
     @State private var hue = 0.075
     @State private var saturation = 0.72
     @State private var level = 55.0
     @State private var enabled = false
+    @AppStorage("wall.preview") private var onWall = true
+    @AppStorage("wall.unlit") private var unlitWall = WallPreview.darkGreen
+    @AppStorage("wall.white") private var whiteWall = WallPreview.litGreen
     @AppStorage("mirrorOA20") private var mirror = true
     @AppStorage("presets.v1") private var presetData = Data()
     @State private var namingPreset = false
     @State private var presetName = ""
     @State private var storageError = false
 
-    private var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
+    private var wall: WallPreview? {
+        onWall ? WallPreview(unlit: unlitWall, white: whiteWall) : nil
+    }
+
+    private func swatch(hue: Double, saturation: Double, level: Double) -> Color {
+        wall?.color(hue: hue, saturation: saturation, level: level)
+            ?? Color(hue: hue, saturation: saturation, brightness: 1)
+    }
+
+    private var tint: Color { swatch(hue: hue, saturation: saturation, level: level) }
     private var locked: Bool { !enabled || lights.ports.isEmpty || lights.busy }
 
     // Presets and preview always use the visible hue, independent of slider direction.
@@ -197,8 +258,11 @@ struct Panel: View {
     }
 
     private var spectrum: some View {
-        let stops = (0...12).map { index in
-            Color(hue: reflect(Double(index) / 12), saturation: 1, brightness: 1)
+        let surface = wall
+        let stops = (0...48).map { index -> Color in
+            let angle = reflect(Double(index) / 48)
+            return surface?.color(hue: angle, saturation: saturation, level: level)
+                ?? Color(hue: angle, saturation: 1, brightness: 1)
         }
         return Slider(value: huePosition)
             .tint(.clear)
@@ -267,7 +331,7 @@ struct Panel: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     Circle()
-                                        .fill(Color(hue: preset.hue, saturation: preset.saturation, brightness: 1))
+                                        .fill(swatch(hue: preset.hue, saturation: preset.saturation, level: preset.level))
                                         .frame(width: 20, height: 20)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(preset.name).lineLimit(1)
@@ -293,11 +357,42 @@ struct Panel: View {
         } header: { Text("Пресеты") }
     }
 
-    private var palette: some View {
-        Section {
+    private var wallSettings: some View {
+        DisclosureGroup("Настроить цвет стены") {
+            ColorPicker("Без подсветки", selection: WallPreview.picker($unlitWall), supportsOpacity: false)
+            ColorPicker("Под белым светом", selection: WallPreview.picker($whiteWall), supportsOpacity: false)
+            Text("Подбери цвет одного участка стены сначала без ламп, затем при насыщенности 0% и яркости 100%. Оставь остальной свет в комнате одинаковым.")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("Вернуть тёмно-зелёную стену") {
+                unlitWall = WallPreview.darkGreen
+                whiteWall = WallPreview.litGreen
+            }.buttonStyle(.borderless)
+        }
+    }
+
+    @ViewBuilder
+    private var preview: some View {
+        if let wall {
+            let center = wall.color(hue: hue, saturation: saturation, level: level)
+            let edge = WallPreview.sample(unlitWall)
+            RoundedRectangle(cornerRadius: 18)
+                .fill(RadialGradient(colors: [center, edge], center: .center, startRadius: 24, endRadius: 205))
+                .frame(height: 95)
+                .accessibilityLabel("Примерный цвет на стене")
+        } else {
             RoundedRectangle(cornerRadius: 18)
                 .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
                 .opacity(0.18 + level/125).frame(height: 95)
+        }
+    }
+
+    private var palette: some View {
+        Section {
+            Picker("Предпросмотр", selection: $onWall) {
+                Text("Лампа").tag(false)
+                Text("На стене").tag(true)
+            }.pickerStyle(.segmented)
+            preview
             spectrum
             VStack {
                 LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
@@ -311,7 +406,8 @@ struct Panel: View {
                 Spacer()
                 Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
             }.buttonStyle(.bordered).disabled(locked)
-        } header: { Text("Предпросмотр") }
+            if onWall { wallSettings }
+        } header: { Text(onWall ? "Примерный цвет на стене" : "Предпросмотр") }
     }
 
     var body: some View {
