@@ -30,79 +30,163 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         log.insert(Date().formatted(date: .omitted, time: .standard) + "  " + message, at: 0)
         log = Array(log.prefix(60))
     }
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn { notice = "Нажмите «Поиск» рядом с лампами" }
-        else {
-            scanning = false
-            devices.removeAll()
-            ports.removeAll()
-            status.removeAll()
-            if busy { finish(false) }
-            notice = central.state == .unauthorized ? "Разрешите Bluetooth для Luma в Настройках" : "Bluetooth недоступен"
+    // Remember only devices selected by the user that exposed the expected write channel.
+    private static let groupKey = "lights.oa20.group.v1"
+    private var saved = Set((UserDefaults.standard.stringArray(forKey: Lights.groupKey) ?? [])
+        .compactMap { UUID(uuidString: $0) }) {
+        didSet {
+            UserDefaults.standard.set(saved.map { $0.uuidString }.sorted(), forKey: Lights.groupKey)
         }
     }
+    private var selected = Set<UUID>()
+    private var retries = [UUID:Timer]()
+
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn {
+            resumeConnections()
+            return
+        }
+        stop?.invalidate()
+        for retry in retries.values { retry.invalidate() }
+        retries.removeAll()
+        selected.removeAll()
+        scanning = false
+        devices.removeAll()
+        ports.removeAll()
+        status.removeAll()
+        if busy { finish(false) }
+        notice = central.state == .unauthorized ? "Разрешите Bluetooth для Luma в Настройках" : "Bluetooth недоступен"
+    }
+
+    func resumeConnections() {
+        guard central.state == .poweredOn else { return }
+        let missing = saved.subtracting(devices.map { $0.identifier })
+        if !missing.isEmpty {
+            devices.append(contentsOf: central.retrievePeripherals(withIdentifiers: Array(missing)))
+        }
+        for p in devices where saved.contains(p.identifier) && !selected.contains(p.identifier) {
+            connect(p)
+        }
+        let needsSearch = !saved.isSubset(of: devices.map { $0.identifier })
+        if !scanning && (needsSearch || devices.isEmpty) { scan() }
+        else if !scanning { updateNotice() }
+    }
+
+    private func updateNotice() {
+        if scanning { notice = "Ищу OA20…" }
+        else if !ports.isEmpty { notice = "Нажмите на лампу, чтобы отключить её и убрать из автоподключения." }
+        else if !selected.isEmpty { notice = "Ожидаю лампы. Нажмите на лампу для отмены." }
+        else if devices.isEmpty { notice = "Лампы не найдены. Проверьте питание и повторите поиск." }
+        else { notice = "Выберите лампы. Luma запомнит их для автоподключения." }
+    }
+
     func scan() {
         guard central.state == .poweredOn else { return }
         stop?.invalidate()
         if scanning {
             central.stopScan()
             scanning = false
-            notice = "Найдено устройств OA20: \(devices.count)"
+            updateNotice()
             return
         }
-        devices.removeAll { $0.state == .disconnected }
+        devices.removeAll { $0.state == .disconnected && !selected.contains($0.identifier) }
         scanning = true
-        notice = "Ищу OA20…"
+        updateNotice()
         central.scanForPeripherals(withServices: nil)
         stop = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
             if self?.scanning == true { self?.scan() }
         }
     }
+
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String:Any], rssi RSSI: NSNumber) {
         let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""
-        guard name.uppercased().contains("OA20"), !devices.contains(where: { $0.identifier == p.identifier }) else { return }
+        guard scanning, saved.contains(p.identifier) || name.uppercased().contains("OA20"),
+              !devices.contains(where: { $0.identifier == p.identifier }) else { return }
         devices.append(p)
         status[p.identifier] = "Нажмите для подключения"
         record("Найдено: " + name)
+        if saved.contains(p.identifier) { connect(p) }
     }
+
+    private func connect(_ p: CBPeripheral) {
+        guard central.state == .poweredOn, p.state == .disconnected else { return }
+        selected.insert(p.identifier)
+        p.delegate = self
+        status[p.identifier] = saved.contains(p.identifier) ? "Автоподключение…" : "Подключение…"
+        // Core Bluetooth keeps the request pending until the lamp is in range.
+        central.connect(p)
+        updateNotice()
+    }
+
     func toggle(_ p: CBPeripheral) {
-        if p.state == .disconnected {
-            p.delegate = self
-            status[p.identifier] = "Подключение…"
-            central.connect(p)
-        } else {
-            ports[p.identifier] = nil
-            central.cancelPeripheralConnection(p)
-            status[p.identifier] = "Отключение…"
-        }
+        let id = p.identifier
+        guard selected.contains(id) || saved.contains(id) else { connect(p); return }
+        selected.remove(id)
+        saved.remove(id)
+        retries.removeValue(forKey: id)?.invalidate()
+        ports[id] = nil
+        status[id] = "Отключено"
+        if p.state != .disconnected { central.cancelPeripheralConnection(p) }
+        updateNotice()
     }
+
+    private func wantsConnection(_ p: CBPeripheral) -> Bool {
+        central.state == .poweredOn && selected.contains(p.identifier) && devices.contains { $0 === p }
+    }
+
     func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        guard wantsConnection(p) else {
+            if central.state == .poweredOn { central.cancelPeripheralConnection(p) }
+            return
+        }
         status[p.identifier] = "Проверка…"
         p.discoverServices(nil)
     }
+
+    private func connectionLost(_ p: CBPeripheral, error: Error?) {
+        guard devices.contains(where: { $0 === p }) else { return }
+        let id = p.identifier
+        ports[id] = nil
+        if targets.contains(p) && busy { finish(false) }
+        record(error?.localizedDescription ?? "Отключено • " + String(id.uuidString.suffix(4)))
+        if wantsConnection(p) && saved.contains(id) {
+            status[id] = "Восстанавливаю связь…"
+            retries[id]?.invalidate()
+            retries[id] = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self, weak p] _ in
+                guard let self, let p, self.wantsConnection(p) else { return }
+                self.retries[id] = nil
+                self.connect(p)
+            }
+        } else {
+            selected.remove(id)
+            status[id] = "Отключено"
+        }
+        updateNotice()
+    }
+
     func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
-        status[p.identifier] = "Ошибка подключения"
-        record(error?.localizedDescription ?? "Нет связи")
+        connectionLost(p, error: error)
     }
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
-        ports[p.identifier] = nil
-        status[p.identifier] = "Отключено"
-        record("Отключено • " + String(p.identifier.uuidString.suffix(4)))
-        if targets.contains(p) && busy { finish(false) }
+        connectionLost(p, error: error)
     }
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard wantsConnection(p) else { return }
         status[p.identifier] = "Канал FFF3 не найден"
         for service in p.services ?? [] { p.discoverCharacteristics(nil, for: service) }
         if let error { record(error.localizedDescription) }
     }
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard wantsConnection(p) else { return }
         if let error { record(error.localizedDescription) }
         for c in service.characteristics ?? [] {
             let writable = c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse)
             record("\(p.identifier.uuidString.suffix(4))  \(service.uuid) / \(c.uuid)" + (writable ? " • запись" : ""))
             if service.uuid == CBUUID(string:"FFF0"), c.uuid == CBUUID(string:"FFF3"), writable, p.state == .connected {
                 ports[p.identifier] = c
-                status[p.identifier] = "В группе • FFF3"
+                saved.insert(p.identifier)
+                status[p.identifier] = "В группе • Автоподключение"
+                updateNotice()
             }
         }
     }
@@ -172,81 +256,20 @@ private struct Preset: Identifiable, Codable {
     let level: Double
 }
 
-// The two samples are screen colors of the same patch of wall under different lighting.
-private struct WallPreview {
-    static let darkGreen = 0x193628
-    static let litGreen = 0x82C99C
-    private let ambient: SIMD3<Double>
-    private let reflected: SIMD3<Double>
-
-    init(unlit: Int, white: Int) {
-        let base = Self.linearRGB(unlit)
-        ambient = base
-        let delta = Self.linearRGB(white) - base
-        // A lamp can add light but cannot darken the room.
-        reflected = SIMD3(max(0, delta.x), max(0, delta.y), max(0, delta.z))
-    }
-
-    private static func linearRGB(_ hex: Int) -> SIMD3<Double> {
-        func component(_ shift: Int) -> Double {
-            let value = Double((hex >> shift) & 255) / 255
-            return value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
-        }
-        return SIMD3(component(16), component(8), component(0))
-    }
-
-    static func sample(_ hex: Int) -> Color {
-        let rgb = linearRGB(hex)
-        return Color(.sRGBLinear, red: rgb.x, green: rgb.y, blue: rgb.z)
-    }
-
-    static func picker(_ value: Binding<Int>) -> Binding<Color> {
-        Binding(get: { sample(value.wrappedValue) }, set: { color in
-            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
-                  let rgb = UIColor(color).cgColor.converted(to: space, intent: .defaultIntent, options: nil)?.components,
-                  rgb.count >= 3 else { return }
-            func byte(_ i: Int) -> Int { Int((min(1, max(0, rgb[i])) * 255).rounded()) }
-            value.wrappedValue = (byte(0) << 16) | (byte(1) << 8) | byte(2)
-        })
-    }
-
-    func color(hue: Double, saturation: Double, level: Double) -> Color {
-        // Approximate the RGB controller as three independent linear PWM channels.
-        let lamp = UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1)
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
-        lamp.getRed(&r, green: &g, blue: &b, alpha: nil)
-        let drive = SIMD3(Double(r), Double(g), Double(b)) * (level / 100)
-        let rgb = ambient + reflected * drive
-        return Color(.sRGBLinear, red: rgb.x, green: rgb.y, blue: rgb.z)
-    }
-}
-
 struct Panel: View {
     @StateObject private var lights = Lights()
     @State private var hue = 0.075
     @State private var saturation = 0.72
     @State private var level = 55.0
-    @State private var enabled = false
-    @AppStorage("wall.preview") private var onWall = true
-    @AppStorage("wall.unlit") private var unlitWall = WallPreview.darkGreen
-    @AppStorage("wall.white") private var whiteWall = WallPreview.litGreen
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage("mirrorOA20") private var mirror = true
     @AppStorage("presets.v1") private var presetData = Data()
     @State private var namingPreset = false
     @State private var presetName = ""
     @State private var storageError = false
 
-    private var wall: WallPreview? {
-        onWall ? WallPreview(unlit: unlitWall, white: whiteWall) : nil
-    }
-
-    private func swatch(hue: Double, saturation: Double, level: Double) -> Color {
-        wall?.color(hue: hue, saturation: saturation, level: level)
-            ?? Color(hue: hue, saturation: saturation, brightness: 1)
-    }
-
-    private var tint: Color { swatch(hue: hue, saturation: saturation, level: level) }
-    private var locked: Bool { !enabled || lights.ports.isEmpty || lights.busy }
+    private var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
+    private var locked: Bool { lights.ports.isEmpty || lights.busy }
 
     // Presets and preview always use the visible hue, independent of slider direction.
     private func reflect(_ value: Double) -> Double {
@@ -258,11 +281,8 @@ struct Panel: View {
     }
 
     private var spectrum: some View {
-        let surface = wall
-        let stops = (0...48).map { index -> Color in
-            let angle = reflect(Double(index) / 48)
-            return surface?.color(hue: angle, saturation: saturation, level: level)
-                ?? Color(hue: angle, saturation: 1, brightness: 1)
+        let stops = (0...12).map { index in
+            Color(hue: reflect(Double(index) / 12), saturation: 1, brightness: 1)
         }
         return Slider(value: huePosition)
             .tint(.clear)
@@ -331,7 +351,7 @@ struct Panel: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     Circle()
-                                        .fill(swatch(hue: preset.hue, saturation: preset.saturation, level: preset.level))
+                                        .fill(Color(hue: preset.hue, saturation: preset.saturation, brightness: 1))
                                         .frame(width: 20, height: 20)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(preset.name).lineLimit(1)
@@ -357,42 +377,11 @@ struct Panel: View {
         } header: { Text("Пресеты") }
     }
 
-    private var wallSettings: some View {
-        DisclosureGroup("Настроить цвет стены") {
-            ColorPicker("Без подсветки", selection: WallPreview.picker($unlitWall), supportsOpacity: false)
-            ColorPicker("Под белым светом", selection: WallPreview.picker($whiteWall), supportsOpacity: false)
-            Text("Подбери цвет одного участка стены сначала без ламп, затем при насыщенности 0% и яркости 100%. Оставь остальной свет в комнате одинаковым.")
-                .font(.footnote).foregroundStyle(.secondary)
-            Button("Вернуть тёмно-зелёную стену") {
-                unlitWall = WallPreview.darkGreen
-                whiteWall = WallPreview.litGreen
-            }.buttonStyle(.borderless)
-        }
-    }
-
-    @ViewBuilder
-    private var preview: some View {
-        if let wall {
-            let center = wall.color(hue: hue, saturation: saturation, level: level)
-            let edge = WallPreview.sample(unlitWall)
-            RoundedRectangle(cornerRadius: 18)
-                .fill(RadialGradient(colors: [center, edge], center: .center, startRadius: 24, endRadius: 205))
-                .frame(height: 95)
-                .accessibilityLabel("Примерный цвет на стене")
-        } else {
+    private var palette: some View {
+        Section {
             RoundedRectangle(cornerRadius: 18)
                 .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
                 .opacity(0.18 + level/125).frame(height: 95)
-        }
-    }
-
-    private var palette: some View {
-        Section {
-            Picker("Предпросмотр", selection: $onWall) {
-                Text("Лампа").tag(false)
-                Text("На стене").tag(true)
-            }.pickerStyle(.segmented)
-            preview
             spectrum
             VStack {
                 LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
@@ -406,8 +395,7 @@ struct Panel: View {
                 Spacer()
                 Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
             }.buttonStyle(.bordered).disabled(locked)
-            if onWall { wallSettings }
-        } header: { Text(onWall ? "Примерный цвет на стене" : "Предпросмотр") }
+        } header: { Text("Предпросмотр") }
     }
 
     var body: some View {
@@ -436,14 +424,16 @@ struct Panel: View {
                 .disabled(lights.busy)
                 Section {
                     Toggle("Зеркальная палитра", isOn: $mirror)
-                    Toggle("Тестовый профиль OA21", isOn: $enabled).disabled(lights.busy)
-                } footer: { Text("Совместимость с OA20 не подтверждена. Сначала проверьте одну лампу. Команда цвета может включить свет.") }
+                }
                 DisclosureGroup("Журнал Bluetooth") {
                     Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
                     ShareLink(item: lights.log.joined(separator: "\n"))
                 }
             }
             .navigationTitle("Luma")
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { lights.resumeConnections() }
+            }
             .preferredColorScheme(.dark)
             .alert("Не удалось сохранить пресеты", isPresented: $storageError) {
                 Button("ОК", role: .cancel) {}
