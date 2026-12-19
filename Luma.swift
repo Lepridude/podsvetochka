@@ -45,6 +45,8 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
     @Published private var selected = Set<UUID>()
     private var retries = [UUID:Timer]()
+    private var attempts = [UUID:Int]()
+    private static let discoveryLimit = 3
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn {
@@ -58,7 +60,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         for retry in retries.values { retry.invalidate() }
         retries.removeAll()
         selected.removeAll()
-        queued = nil
+        commands.removeAll()
         liveQueue.removeAll()
         scanning = false
         devices.removeAll()
@@ -75,7 +77,13 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             resumeConnections()
         } else {
             liveQueue.removeAll()
-            if currentAction.isLive && waitingForCapacity { finish(false) }
+            commands.removeAll { $0.action != .off }
+            // Never resume an unsent power-on or color after suspension.
+            if busy && currentAction != .off && !packets.isEmpty {
+                packets.removeAll()
+                failed = true
+                if pending.isEmpty { finish(false) }
+            }
             if scanning { stopSearch() }
         }
     }
@@ -112,6 +120,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private func startSearch() {
         guard foreground, central.state == .poweredOn else { return }
         paused.removeAll()
+        attempts.removeAll()
         incompatible.removeAll()
         devices.removeAll { $0.state == .disconnected && !saved.contains($0.identifier) && !selected.contains($0.identifier) }
         scanning = true
@@ -176,6 +185,10 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         guard foreground, central.state == .poweredOn, !paused.contains(id),
               !incompatible.contains(id), ports[id] == nil, checks[id] == nil,
               retries[id] == nil else { return }
+        if !saved.contains(id) {
+            guard attempts[id, default: 0] < Self.discoveryLimit else { return }
+            attempts[id, default: 0] += 1
+        }
         if !busy { progress = "" }
         selected.insert(id)
         p.delegate = self
@@ -193,6 +206,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         let id = p.identifier
         if !selected.contains(id) && !saved.contains(id) {
             paused.remove(id)
+            attempts[id] = nil
             incompatible.remove(id)
             connect(p)
             return
@@ -227,19 +241,42 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         p.discoverServices([CBUUID(string: "FFF0")])
     }
 
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidatedServices: [CBService]) {
+        guard wantsConnection(p), p.state == .connected, ports[p.identifier] != nil,
+              invalidatedServices.contains(where: { $0.uuid == CBUUID(string: "FFF0") }) else { return }
+        dropChannel(p)
+        record("Повторная проверка • " + String(p.identifier.uuidString.suffix(4)))
+        inspect(p)
+        updateNotice()
+    }
+
+    private func dropChannel(_ p: CBPeripheral) {
+        let id = p.identifier
+        ports[id] = nil
+        guard busy, targets.contains(p) else {
+            if selected.contains(id) { progress = "" }
+            return
+        }
+        // Keep outstanding acknowledgements on the other links associated with
+        // their original command. A late reply must not acknowledge a new write.
+        failed = true
+        pending.remove(id)
+        blockedOff.remove(id)
+        if pending.isEmpty && blockedOff.isEmpty { finish(false) }
+    }
+
     private func connectionLost(_ p: CBPeripheral, error: Error?) {
         guard devices.contains(where: { $0 === p }) else { return }
         let id = p.identifier
         clearTimers(id)
-        ports[id] = nil
-        if targets.contains(p) && busy { finish(false) }
-        else if selected.contains(id) { progress = "" }
+        dropChannel(p)
         record(error?.localizedDescription ?? "Отключено • " + String(id.uuidString.suffix(4)))
         if wantsConnection(p) && !paused.contains(id) {
             scheduleReconnect(p)
         } else {
             selected.remove(id)
-            status[id] = incompatible.contains(id) ? "Нет канала FFF3" : "Пауза • нажмите для подключения"
+            if incompatible.contains(id) { status[id] = "Нет канала FFF3" }
+            else if paused.contains(id) { status[id] = "Пауза • нажмите для подключения" }
         }
         updateNotice()
     }
@@ -253,6 +290,12 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private func scheduleReconnect(_ p: CBPeripheral) {
         let id = p.identifier
         clearTimers(id)
+        if !saved.contains(id), attempts[id, default: 0] >= Self.discoveryLimit {
+            selected.remove(id)
+            status[id] = "Нет связи • нажмите для повтора"
+            updateNotice()
+            return
+        }
         status[id] = "Восстанавливаю связь…"
         retries[id] = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self, weak p] _ in
             guard let self, let p, self.wantsConnection(p) else { return }
@@ -279,6 +322,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         checks.removeValue(forKey: id)?.invalidate()
         if let error {
             record(error.localizedDescription)
+            scheduleReconnect(p)
         } else {
             incompatible.insert(id)
             selected.remove(id)
@@ -299,7 +343,8 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard wantsConnection(p), p.state == .connected, service.uuid == CBUUID(string: "FFF0") else { return }
+        guard wantsConnection(p), p.state == .connected, service.uuid == CBUUID(string: "FFF0"),
+              p.services?.contains(where: { $0 === service }) == true else { return }
         guard error == nil, let port = service.characteristics?.first(where: {
             $0.uuid == CBUUID(string: "FFF3") && ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse))
         }) else {
@@ -308,6 +353,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         }
         let id = p.identifier
         clearTimers(id)
+        attempts[id] = nil
         ports[id] = port
         saved.insert(id)
         status[id] = "В группе • Автоподключение"
@@ -340,7 +386,12 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         let recipients: Set<UUID>
         let action: Action
     }
-    private var queued: Command?
+    // At most a power command followed by the most recent explicit Apply.
+    private var commands = [Command]()
+    private var blockedOff = Set<UUID>()
+    var turningOff: Bool {
+        commands.first?.action == .off || (busy && currentAction == .off && commands.first?.action != .on)
+    }
     // One pending RGB frame and one brightness frame at most, regardless of drag speed.
     private var liveQueue = [Command]()
     private var currentLabel = ""
@@ -369,13 +420,13 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 
     private func send(_ frames: [[UInt8]], label: String, action: Action) {
-        guard !ports.isEmpty, action == .off || ready else { return }
+        guard !ports.isEmpty, action == .off || (ready && foreground) else { return }
+        if turningOff && action != .on && action != .off { return }
         let command = Command(frames: frames, label: label, recipients: Set(ports.keys), action: action)
         if action.isLive {
-            guard foreground, queued?.action != .off, !busy || currentAction != .off else { return }
             if busy {
                 // A frame blocked on peripheral capacity hasn't been written to any lamp yet.
-                if waitingForCapacity, currentAction == action, queued == nil,
+                if waitingForCapacity, currentAction == action, commands.isEmpty,
                    command.recipients == Set(targets.map({ $0.identifier })) {
                     packets = frames.map { Data($0) }
                 } else if let index = liveQueue.firstIndex(where: { $0.action == action }) {
@@ -389,8 +440,17 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             liveQueue.removeAll()
         }
         if busy {
-            // Keep the latest explicit intent, e.g. Apply immediately after Power On.
-            queued = command
+            if action == .apply {
+                commands.removeAll { $0.action == .apply }
+            } else {
+                commands.removeAll()
+                if action == .off && currentAction == .off { return }
+            }
+            commands.append(command)
+            if action == .off && waitingForCapacity {
+                finish(false)
+                return
+            }
             progress = "Далее • " + label
             record(progress)
             return
@@ -400,7 +460,8 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     private func begin(_ command: Command) {
         guard central.state == .poweredOn, !command.recipients.isEmpty,
-              command.action == .off || (ready && command.recipients == group) else {
+              command.action == .off || (foreground && ready && command.recipients == group) else {
+            commands.removeAll()
             liveQueue.removeAll()
             progress = "Группа изменилась. Повторите команду."
             record(progress)
@@ -416,7 +477,35 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         packets = command.frames.map { Data($0) }
         if !currentAction.isLive { record(currentLabel + " • ламп: \(targets.count)") }
         guard !targets.isEmpty, targets.count == recipients.count else { finish(false); return }
-        next()
+        if currentAction == .off {
+            blockedOff = recipients
+            armDeadline()
+            flushOff()
+        } else {
+            next()
+        }
+    }
+
+    // Power-off is a single packet. Each writable link can take it immediately,
+    // even if another link has no buffer space. Never retry a submitted packet.
+    private func flushOff() {
+        guard let data = packets.first else { return }
+        for p in targets where blockedOff.contains(p.identifier) {
+            guard p.state == .connected, let c = ports[p.identifier] else {
+                blockedOff.remove(p.identifier)
+                failed = true
+                continue
+            }
+            let ack = c.properties.contains(.write)
+            guard ack || p.canSendWriteWithoutResponse else { continue }
+            blockedOff.remove(p.identifier)
+            if ack { pending.insert(p.identifier) }
+            p.writeValue(data, for: c, type: ack ? .withResponse : .withoutResponse)
+        }
+        if blockedOff.isEmpty {
+            packets.removeAll()
+            if pending.isEmpty { advance() }
+        }
     }
 
     private func next() {
@@ -425,12 +514,12 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             finish(false)
             return
         }
-        if currentAction.isLive && !packets.isEmpty &&
+        if !packets.isEmpty && currentAction != .off &&
             (!foreground || !ready || Set(targets.map({ $0.identifier })) != group) {
             finish(false)
             return
         }
-        if queued?.action == .off && !packets.isEmpty {
+        if commands.first?.action == .off && !packets.isEmpty {
             finish(false)
             return
         }
@@ -460,27 +549,32 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 
     func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
-        guard waitingForCapacity, targets.contains(peripheral) else { return }
-        next()
+        guard busy, targets.contains(peripheral) else { return }
+        if blockedOff.contains(peripheral.identifier) { flushOff() }
+        else if waitingForCapacity { next() }
     }
 
     private func armDeadline() {
         deadline?.invalidate()
         deadline = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
             guard let self, self.busy else { return }
-            self.record(self.waitingForCapacity ? "Bluetooth занят" : "Нет ответа от лампы")
+            self.record(self.waitingForCapacity || !self.blockedOff.isEmpty ? "Bluetooth занят" : "Нет ответа от лампы")
             for p in self.targets where self.pending.contains(p.identifier) {
                 self.ports[p.identifier] = nil
+                self.scheduleReconnect(p)
                 self.central.cancelPeripheralConnection(p)
             }
             self.finish(false)
         }
+        if let deadline { RunLoop.main.add(deadline, forMode: .common) }
     }
 
     func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         guard busy, ports[p.identifier] === characteristic, pending.remove(p.identifier) != nil else { return }
         if let error { failed = true; record(error.localizedDescription) }
-        if pending.isEmpty { advance() }
+        if pending.isEmpty && blockedOff.isEmpty {
+            if failed { finish(false) } else { advance() }
+        }
     }
 
     private func advance() {
@@ -499,17 +593,16 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         step?.invalidate()
         waitingForCapacity = false
         pending.removeAll()
+        blockedOff.removeAll()
         packets.removeAll()
         if !ok || !foreground { liveQueue.removeAll() }
-        if ok, queued == nil, !liveQueue.isEmpty {
-            let frame = liveQueue.removeFirst()
-            if ready && frame.recipients == group {
-                // Continue the same burst without flickering the UI or flooding the journal.
-                currentAction = frame.action
-                currentLabel = frame.label
-                progress = "Регулировка света…"
-                packets = frame.frames.map { Data($0) }
-                next()
+        if ok, commands.isEmpty, !liveQueue.isEmpty {
+            // A lamp can join while a previous write is awaiting its ACK.
+            // Only events from the current group can start the next burst.
+            liveQueue.removeAll { $0.recipients != group }
+            if ready && !liveQueue.isEmpty {
+                let frame = liveQueue.removeFirst()
+                begin(frame)
                 return
             }
             liveQueue.removeAll()
@@ -518,14 +611,16 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         if ok {
             progress = "Отправлено • \(targets.count) из \(group.count)"
         } else {
-            progress = queued?.action == .off ? "Прервано для выключения" : "Сбой отправки. Проверьте подключение."
+            progress = commands.first?.action == .off ? "Прервано для выключения" : "Сбой отправки. Проверьте подключение."
         }
         record(currentLabel + " • " + progress)
         targets.removeAll()
-        let following = queued
-        queued = nil
         // Never replay an on/color request after a link failure or reconnect.
-        if let following, ok || following.action == .off { begin(following) }
+        if !ok { commands.removeAll { $0.action != .off } }
+        if !commands.isEmpty {
+            let following = commands.removeFirst()
+            begin(following)
+        }
     }
 }
 
@@ -535,6 +630,16 @@ private struct Preset: Identifiable, Codable {
     let hue: Double
     let saturation: Double
     let level: Double
+
+    // Keep damaged entries in storage, but never feed them to a slider or UInt8.
+    static func visible(in data: Data) -> [Preset] {
+        guard let items = try? JSONDecoder().decode([Preset].self, from: data) else { return [] }
+        var seen = Set<UUID>()
+        return items.filter {
+            (0...1).contains($0.hue) && (0...1).contains($0.saturation) &&
+            (1...100).contains($0.level) && seen.insert($0.id).inserted
+        }
+    }
 }
 
 struct Panel: View {
@@ -599,7 +704,7 @@ struct Panel: View {
         guard color.getRed(&r, green: &g, blue: &b, alpha: nil) else { return [] }
         // Reflect HSV around red for controllers with swapped green and blue.
         let channels = mirror ? [r, b, g] : [r, g, b]
-        return channels.map { UInt8(($0 * 255).rounded()) }
+        return channels.map { UInt8((min(1, max(0, $0)) * 255).rounded()) }
     }
 
     private func apply() {
@@ -609,7 +714,7 @@ struct Panel: View {
     }
 
     private var presets: [Preset] {
-        (try? JSONDecoder().decode([Preset].self, from: presetData)) ?? []
+        Preset.visible(in: presetData)
     }
 
     private func updatePresets(_ change: (inout [Preset]) -> Void) {
@@ -702,7 +807,7 @@ struct Panel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.borderedProminent)
-            .disabled(!lights.ready)
+            .disabled(!lights.ready || lights.turningOff)
             HStack {
                 Button { lights.power(true) } label: {
                     Text("Включить").frame(maxWidth: .infinity, minHeight: 34)
@@ -766,7 +871,7 @@ struct Panel: View {
                 Toggle("Зеркальная палитра", isOn: $mirror)
             }
             DisclosureGroup("Журнал Bluetooth") {
-                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1"))
+                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2"))
                     .font(.caption).foregroundStyle(.secondary)
                 if lights.log.isEmpty {
                     Text("Пока нет событий").foregroundStyle(.secondary)
