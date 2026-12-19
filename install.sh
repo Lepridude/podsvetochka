@@ -20,7 +20,7 @@ read_setting() {
 }
 team=""
 bundle=""
-for path in "$PWD" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
+for path in "$PWD" "$HOME/Desktop/Luma-030" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
     file="$path/$project/project.pbxproj"
     [[ -f "$file" ]] || continue
     team=$(read_setting "$file" DEVELOPMENT_TEAM)
@@ -47,8 +47,8 @@ if phones.count == 1, let id = phones.first { print(id) }
 ') || fallback "Не удалось получить список устройств."
 [[ -n "$device" ]] || fallback "Подключите один разблокированный iPhone к Mac."
 
-echo "Собираю Luma 0.3.0…"
-build="$PWD/build/Phone-030"
+echo "Собираю Luma 0.3.1…"
+build="$PWD/build/Phone-031"
 xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
     -destination "platform=iOS,id=$device" -derivedDataPath "$build" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle" build \
@@ -56,7 +56,7 @@ xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
 app="$build/Build/Products/Debug-iphoneos/Luma.app"
 plist() { plutil -extract "$1" raw "$app/Info.plist"; }
 version=$(plist CFBundleShortVersionString) || fallback "Не удалось прочитать версию сборки."
-[[ "$version" == 0.3.0 && "$(plist CFBundleVersion)" == 4 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
+[[ "$version" == 0.3.1 && "$(plist CFBundleVersion)" == 5 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
     || fallback "Не совпала версия или идентификатор приложения."
 [[ "$(plist CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" == AppIcon && -s "$app/Assets.car" ]] \
     || fallback "В сборке не найден каталог AppIcon."

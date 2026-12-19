@@ -59,6 +59,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         retries.removeAll()
         selected.removeAll()
         queued = nil
+        liveQueue.removeAll()
         scanning = false
         devices.removeAll()
         ports.removeAll()
@@ -72,8 +73,10 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         foreground = active
         if active {
             resumeConnections()
-        } else if scanning {
-            stopSearch()
+        } else {
+            liveQueue.removeAll()
+            if currentAction.isLive && waitingForCapacity { finish(false) }
+            if scanning { stopSearch() }
         }
     }
 
@@ -326,7 +329,10 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         updateNotice()
     }
 
-    private enum Action { case on, off, apply }
+    private enum Action {
+        case on, off, apply, liveColor, liveLevel
+        var isLive: Bool { self == .liveColor || self == .liveLevel }
+    }
 
     private struct Command {
         let frames: [[UInt8]]
@@ -335,6 +341,8 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         let action: Action
     }
     private var queued: Command?
+    // One pending RGB frame and one brightness frame at most, regardless of drag speed.
+    private var liveQueue = [Command]()
     private var currentLabel = ""
     private var currentAction = Action.apply
     private var waitingForCapacity = false
@@ -350,11 +358,38 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         send(frames, label: label, action: .apply)
     }
 
+    func adjustColor(_ rgb: [UInt8]) {
+        guard rgb.count == 3 else { return }
+        send([[126,0,5,3] + rgb + [0,239]], label: "Цвет", action: .liveColor)
+    }
+
+    func adjustBrightness(_ level: UInt8) {
+        guard (1...100).contains(level) else { return }
+        send([[126,4,1,level,1,255,255,0,239]], label: "Яркость", action: .liveLevel)
+    }
+
     private func send(_ frames: [[UInt8]], label: String, action: Action) {
         guard !ports.isEmpty, action == .off || ready else { return }
         let command = Command(frames: frames, label: label, recipients: Set(ports.keys), action: action)
+        if action.isLive {
+            guard foreground, queued?.action != .off, !busy || currentAction != .off else { return }
+            if busy {
+                // A frame blocked on peripheral capacity hasn't been written to any lamp yet.
+                if waitingForCapacity, currentAction == action, queued == nil,
+                   command.recipients == Set(targets.map({ $0.identifier })) {
+                    packets = frames.map { Data($0) }
+                } else if let index = liveQueue.firstIndex(where: { $0.action == action }) {
+                    liveQueue[index] = command
+                } else {
+                    liveQueue.append(command)
+                }
+                return
+            }
+        } else {
+            liveQueue.removeAll()
+        }
         if busy {
-            // Keep the latest intent, e.g. Apply immediately after Power On.
+            // Keep the latest explicit intent, e.g. Apply immediately after Power On.
             queued = command
             progress = "Далее • " + label
             record(progress)
@@ -366,6 +401,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private func begin(_ command: Command) {
         guard central.state == .poweredOn, !command.recipients.isEmpty,
               command.action == .off || (ready && command.recipients == group) else {
+            liveQueue.removeAll()
             progress = "Группа изменилась. Повторите команду."
             record(progress)
             return
@@ -376,9 +412,9 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         failed = false
         currentLabel = command.label
         currentAction = command.action
-        progress = currentLabel + "…"
+        progress = currentAction.isLive ? "Регулировка света…" : currentLabel + "…"
         packets = command.frames.map { Data($0) }
-        record(currentLabel + " • ламп: \(targets.count)")
+        if !currentAction.isLive { record(currentLabel + " • ламп: \(targets.count)") }
         guard !targets.isEmpty, targets.count == recipients.count else { finish(false); return }
         next()
     }
@@ -386,6 +422,11 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private func next() {
         guard busy, pending.isEmpty else { return }
         guard !failed, targets.allSatisfy({ $0.state == .connected && ports[$0.identifier] != nil }) else {
+            finish(false)
+            return
+        }
+        if currentAction.isLive && !packets.isEmpty &&
+            (!foreground || !ready || Set(targets.map({ $0.identifier })) != group) {
             finish(false)
             return
         }
@@ -444,10 +485,13 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     private func advance() {
         deadline?.invalidate()
-        let pause = currentAction == .on ? 0.35 : 0.15
-        step = Timer.scheduledTimer(withTimeInterval: pause, repeats: false) { [weak self] _ in
+        let pause = currentAction.isLive ? 0.05 : (currentAction == .on ? 0.35 : 0.15)
+        let timer = Timer.scheduledTimer(withTimeInterval: pause, repeats: false) { [weak self] _ in
             self?.next()
         }
+        // Keep pacing BLE writes while UIKit is tracking a finger on a slider.
+        RunLoop.main.add(timer, forMode: .common)
+        step = timer
     }
 
     private func finish(_ ok: Bool) {
@@ -456,6 +500,20 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         waitingForCapacity = false
         pending.removeAll()
         packets.removeAll()
+        if !ok || !foreground { liveQueue.removeAll() }
+        if ok, queued == nil, !liveQueue.isEmpty {
+            let frame = liveQueue.removeFirst()
+            if ready && frame.recipients == group {
+                // Continue the same burst without flickering the UI or flooding the journal.
+                currentAction = frame.action
+                currentLabel = frame.label
+                progress = "Регулировка света…"
+                packets = frame.frames.map { Data($0) }
+                next()
+                return
+            }
+            liveQueue.removeAll()
+        }
         busy = false
         if ok {
             progress = "Отправлено • \(targets.count) из \(group.count)"
@@ -499,7 +557,25 @@ struct Panel: View {
     }
 
     private var huePosition: Binding<Double> {
-        Binding(get: { reflect(hue) }, set: { hue = reflect($0) })
+        Binding(get: { reflect(hue) }, set: { value in
+            let angle = reflect(value)
+            hue = angle
+            lights.adjustColor(rgb(hue: angle, saturation: saturation))
+        })
+    }
+
+    private var saturationPosition: Binding<Double> {
+        Binding(get: { saturation }, set: { value in
+            saturation = value
+            lights.adjustColor(rgb(hue: hue, saturation: value))
+        })
+    }
+
+    private var brightnessPosition: Binding<Double> {
+        Binding(get: { level }, set: { value in
+            level = value
+            lights.adjustBrightness(UInt8(value.rounded()))
+        })
     }
 
     private var spectrum: some View {
@@ -517,12 +593,18 @@ struct Panel: View {
             .accessibilityValue("\(Int((hue * 360).rounded()))°")
     }
 
-    private func apply() {
+    private func rgb(hue: Double, saturation: Double) -> [UInt8] {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
-        guard UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1).getRed(&r, green: &g, blue: &b, alpha: nil) else { return }
+        let color = UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1)
+        guard color.getRed(&r, green: &g, blue: &b, alpha: nil) else { return [] }
         // Reflect HSV around red for controllers with swapped green and blue.
         let channels = mirror ? [r, b, g] : [r, g, b]
-        let rgb = channels.map { UInt8(($0 * 255).rounded()) }
+        return channels.map { UInt8(($0 * 255).rounded()) }
+    }
+
+    private func apply() {
+        let rgb = self.rgb(hue: hue, saturation: saturation)
+        guard rgb.count == 3 else { return }
         lights.send([[126,0,5,3] + rgb + [0,239], [126,4,1,UInt8(level),1,255,255,0,239]], label: "Цвет \(rgb) • \(Int(level))%")
     }
 
@@ -644,9 +726,9 @@ struct Panel: View {
             spectrum
             VStack {
                 LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
-                Slider(value: $saturation).tint(tint)
+                Slider(value: saturationPosition).tint(tint)
                 LabeledContent("Яркость", value: "\(Int(level))%")
-                Slider(value: $level, in: 1...100, step: 1).tint(tint)
+                Slider(value: brightnessPosition, in: 1...100, step: 1).tint(tint)
             }
             controls
         }
@@ -684,7 +766,7 @@ struct Panel: View {
                 Toggle("Зеркальная палитра", isOn: $mirror)
             }
             DisclosureGroup("Журнал Bluetooth") {
-                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"))
+                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.1"))
                     .font(.caption).foregroundStyle(.secondary)
                 if lights.log.isEmpty {
                     Text("Пока нет событий").foregroundStyle(.secondary)
