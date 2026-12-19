@@ -164,23 +164,161 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 }
 
+private struct Preset: Identifiable, Codable {
+    let id: UUID
+    let name: String
+    let hue: Double
+    let saturation: Double
+    let level: Double
+}
+
 struct Panel: View {
     @StateObject private var lights = Lights()
     @State private var hue = 0.075
     @State private var saturation = 0.72
     @State private var level = 55.0
     @State private var enabled = false
-    var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
-    var locked: Bool { !enabled || lights.ports.isEmpty || lights.busy }
-    func apply() {
+    @AppStorage("mirrorOA20") private var mirror = true
+    @AppStorage("presets.v1") private var presetData = Data()
+    @State private var namingPreset = false
+    @State private var presetName = ""
+    @State private var storageError = false
+
+    private var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
+    private var locked: Bool { !enabled || lights.ports.isEmpty || lights.busy }
+
+    // Presets and preview always use the visible hue, independent of slider direction.
+    private func reflect(_ value: Double) -> Double {
+        mirror ? 1 - value : value
+    }
+
+    private var huePosition: Binding<Double> {
+        Binding(get: { reflect(hue) }, set: { hue = reflect($0) })
+    }
+
+    private var spectrum: some View {
+        let stops = (0...12).map { index in
+            Color(hue: reflect(Double(index) / 12), saturation: 1, brightness: 1)
+        }
+        return Slider(value: huePosition)
+            .tint(.clear)
+            .background {
+                LinearGradient(colors: stops, startPoint: .leading, endPoint: .trailing)
+                    .frame(height: 10).clipShape(Capsule())
+                    .padding(.horizontal, 12)
+            }
+            .accessibilityLabel("Оттенок")
+            .accessibilityValue("\(Int((hue * 360).rounded()))°")
+    }
+
+    private func apply() {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
         guard UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1).getRed(&r, green: &g, blue: &b, alpha: nil) else { return }
-        let rgb = [r,g,b].map { UInt8(($0 * 255).rounded()) }
+        // Reflect HSV around red for controllers with swapped green and blue.
+        let channels = mirror ? [r, b, g] : [r, g, b]
+        let rgb = channels.map { UInt8(($0 * 255).rounded()) }
         lights.send([[126,0,5,3] + rgb + [0,239], [126,4,1,UInt8(level),1,255,255,0,239]], label: "Цвет \(rgb) • \(Int(level))%")
     }
+
+    private var presets: [Preset] {
+        (try? JSONDecoder().decode([Preset].self, from: presetData)) ?? []
+    }
+
+    private func updatePresets(_ change: (inout [Preset]) -> Void) {
+        do {
+            var items: [Preset] = []
+            if !presetData.isEmpty {
+                items = try JSONDecoder().decode([Preset].self, from: presetData)
+            }
+            change(&items)
+            presetData = try JSONEncoder().encode(items)
+        } catch {
+            storageError = true
+        }
+    }
+
+    private var presetSection: some View {
+        Section {
+            Button {
+                presetName = ""
+                namingPreset = true
+            } label: {
+                Label("Сохранить пресет", systemImage: "plus.circle")
+            }
+            .alert("Новый пресет", isPresented: $namingPreset) {
+                TextField("Например, Вечер", text: $presetName)
+                Button("Отмена", role: .cancel) {}
+                Button("Сохранить") {
+                    let name = presetName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    updatePresets { items in
+                        items.insert(Preset(id: UUID(), name: name, hue: hue, saturation: saturation, level: level), at: 0)
+                    }
+                }
+                .disabled(presetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if !presets.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(presets) { preset in
+                            Button {
+                                hue = preset.hue
+                                saturation = preset.saturation
+                                level = preset.level
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(Color(hue: preset.hue, saturation: preset.saturation, brightness: 1))
+                                        .frame(width: 20, height: 20)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(preset.name).lineLimit(1)
+                                        Text("\(Int(preset.level))%").font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(.horizontal, 12).frame(height: 48)
+                                .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityHint("Загрузить в предпросмотр")
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    updatePresets { items in items.removeAll { $0.id == preset.id } }
+                                } label: {
+                                    Label("Удалить пресет", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } header: { Text("Пресеты") }
+    }
+
+    private var palette: some View {
+        Section {
+            RoundedRectangle(cornerRadius: 18)
+                .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
+                .opacity(0.18 + level/125).frame(height: 95)
+            spectrum
+            VStack {
+                LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
+                Slider(value: $saturation).tint(tint)
+                LabeledContent("Яркость", value: "\(Int(level))%")
+                Slider(value: $level, in: 1...100, step: 1).tint(tint)
+            }
+            Button("Применить ко всей группе", action: apply).disabled(locked)
+            HStack {
+                Button("Включить") { lights.send([[126,4,4,240,0,1,255,0,239]], label: "Включение") }
+                Spacer()
+                Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
+            }.buttonStyle(.bordered).disabled(locked)
+        } header: { Text("Предпросмотр") }
+    }
+
     var body: some View {
         NavigationStack {
             List {
+                palette
+                presetSection
                 Section {
                     HStack {
                         Text("В группе · \(lights.ports.count)").font(.headline)
@@ -201,32 +339,19 @@ struct Panel: View {
                 } footer: { Text(lights.notice) }
                 .disabled(lights.busy)
                 Section {
-                    RoundedRectangle(cornerRadius: 18)
-                        .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
-                        .opacity(0.18 + level/125).frame(height: 95)
-                    Slider(value: $hue).tint(tint).accessibilityLabel("Оттенок")
-                        .background(LinearGradient(colors: (0...12).map { Color(hue: Double($0)/12, saturation: 1, brightness: 1) }, startPoint: .leading, endPoint: .trailing).frame(height: 10).clipShape(Capsule()))
-                    VStack {
-                        LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
-                        Slider(value: $saturation).tint(tint)
-                        LabeledContent("Яркость", value: "\(Int(level))%")
-                        Slider(value: $level, in: 1...100, step: 1).tint(tint)
-                    }
-                    Button("Применить ко всей группе", action: apply).disabled(locked)
-                    HStack {
-                        Button("Включить") { lights.send([[126,4,4,240,0,1,255,0,239]], label: "Включение") }
-                        Spacer()
-                        Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
-                    }.buttonStyle(.bordered).disabled(locked)
-                } header: { Text("Предпросмотр") }
-                Section {
+                    Toggle("Зеркальная палитра", isOn: $mirror)
                     Toggle("Тестовый профиль OA21", isOn: $enabled).disabled(lights.busy)
                 } footer: { Text("Совместимость с OA20 не подтверждена. Сначала проверьте одну лампу. Команда цвета может включить свет.") }
                 DisclosureGroup("Журнал Bluetooth") {
                     Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
                     ShareLink(item: lights.log.joined(separator: "\n"))
                 }
-            }.navigationTitle("Luma").preferredColorScheme(.dark)
+            }
+            .navigationTitle("Luma")
+            .preferredColorScheme(.dark)
+            .alert("Не удалось сохранить пресеты", isPresented: $storageError) {
+                Button("ОК", role: .cancel) {}
+            }
         }
     }
 }
