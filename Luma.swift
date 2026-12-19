@@ -32,13 +32,13 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
     // Remember only devices selected by the user that exposed the expected write channel.
     private static let groupKey = "lights.oa20.group.v1"
-    private var saved = Set((UserDefaults.standard.stringArray(forKey: Lights.groupKey) ?? [])
+    @Published private var saved = Set((UserDefaults.standard.stringArray(forKey: Lights.groupKey) ?? [])
         .compactMap { UUID(uuidString: $0) }) {
         didSet {
             UserDefaults.standard.set(saved.map { $0.uuidString }.sorted(), forKey: Lights.groupKey)
         }
     }
-    private var selected = Set<UUID>()
+    @Published private var selected = Set<UUID>()
     private var retries = [UUID:Timer]()
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -50,11 +50,13 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         for retry in retries.values { retry.invalidate() }
         retries.removeAll()
         selected.removeAll()
+        queued = nil
         scanning = false
         devices.removeAll()
         ports.removeAll()
         status.removeAll()
         if busy { finish(false) }
+        progress = ""
         notice = central.state == .unauthorized ? "Разрешите Bluetooth для Luma в Настройках" : "Bluetooth недоступен"
     }
 
@@ -67,8 +69,8 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         for p in devices where saved.contains(p.identifier) && !selected.contains(p.identifier) {
             connect(p)
         }
-        let needsSearch = !saved.isSubset(of: devices.map { $0.identifier })
-        if !scanning && (needsSearch || devices.isEmpty) { scan() }
+        // Also look for new OA20 lamps when the saved group is already known.
+        if !scanning && !busy { scan() }
         else if !scanning { updateNotice() }
     }
 
@@ -110,6 +112,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     private func connect(_ p: CBPeripheral) {
         guard central.state == .poweredOn, p.state == .disconnected else { return }
+        if !busy { progress = "" }
         selected.insert(p.identifier)
         p.delegate = self
         status[p.identifier] = saved.contains(p.identifier) ? "Автоподключение…" : "Подключение…"
@@ -121,6 +124,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     func toggle(_ p: CBPeripheral) {
         let id = p.identifier
         guard selected.contains(id) || saved.contains(id) else { connect(p); return }
+        progress = ""
         selected.remove(id)
         saved.remove(id)
         retries.removeValue(forKey: id)?.invalidate()
@@ -148,6 +152,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         let id = p.identifier
         ports[id] = nil
         if targets.contains(p) && busy { finish(false) }
+        else if selected.contains(id) { progress = "" }
         record(error?.localizedDescription ?? "Отключено • " + String(id.uuidString.suffix(4)))
         if wantsConnection(p) && saved.contains(id) {
             status[id] = "Восстанавливаю связь…"
@@ -190,61 +195,162 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             }
         }
     }
+    // A group command must cover the complete selection, even during reconnection.
+    var group: Set<UUID> { saved.union(selected) }
+    var ready: Bool { !group.isEmpty && group == Set(ports.keys) }
+    var missingDevices: [UUID] {
+        saved.subtracting(devices.map { $0.identifier }).sorted { $0.uuidString < $1.uuidString }
+    }
+
+    func forgetMissing(_ id: UUID) {
+        guard !busy, missingDevices.contains(id) else { return }
+        saved.remove(id)
+        progress = ""
+        updateNotice()
+    }
+
+    private enum Action { case on, off, apply }
+
+    private struct Command {
+        let frames: [[UInt8]]
+        let label: String
+        let recipients: Set<UUID>
+        let action: Action
+    }
+    private var queued: Command?
+    private var currentLabel = ""
+    private var currentAction = Action.apply
+    private var waitingForCapacity = false
+    private var step: Timer?
+    @Published private(set) var progress = ""
+
+    func power(_ on: Bool) {
+        let frame: [UInt8] = on ? [126,4,4,240,0,1,255,0,239] : [126,4,4,0,0,0,255,0,239]
+        send([frame], label: on ? "Включение" : "Выключение", action: on ? .on : .off)
+    }
+
     func send(_ frames: [[UInt8]], label: String) {
-        guard !busy, !ports.isEmpty else { return }
-        targets = devices.filter { ports[$0.identifier] != nil }
-        guard targets.count == ports.count else { return }
+        send(frames, label: label, action: .apply)
+    }
+
+    private func send(_ frames: [[UInt8]], label: String, action: Action) {
+        guard !ports.isEmpty, action == .off || ready else { return }
+        let command = Command(frames: frames, label: label, recipients: Set(ports.keys), action: action)
+        if busy {
+            // Keep the latest intent, e.g. Apply immediately after Power On.
+            queued = command
+            progress = "Далее • " + label
+            record(progress)
+            return
+        }
+        begin(command)
+    }
+
+    private func begin(_ command: Command) {
+        guard central.state == .poweredOn, !command.recipients.isEmpty,
+              command.action == .off || (ready && command.recipients == group) else {
+            progress = "Группа изменилась. Повторите команду."
+            record(progress)
+            return
+        }
+        let recipients = command.action == .off ? command.recipients.intersection(ports.keys) : command.recipients
+        targets = devices.filter { recipients.contains($0.identifier) }
         busy = true
         failed = false
-        packets = frames.map { Data($0) }
-        record(label + " • ламп: \(targets.count)")
+        currentLabel = command.label
+        currentAction = command.action
+        progress = currentLabel + "…"
+        packets = command.frames.map { Data($0) }
+        record(currentLabel + " • ламп: \(targets.count)")
+        guard !targets.isEmpty, targets.count == recipients.count else { finish(false); return }
         next()
     }
+
     private func next() {
-        guard busy else { return }
-        guard !failed, targets.allSatisfy({ $0.state == .connected && ports[$0.identifier] != nil }) else { finish(false); return }
-        if packets.isEmpty { finish(true); return }
-        let data = packets.removeFirst()
+        guard busy, pending.isEmpty else { return }
+        guard !failed, targets.allSatisfy({ $0.state == .connected && ports[$0.identifier] != nil }) else {
+            finish(false)
+            return
+        }
+        if queued?.action == .off && !packets.isEmpty {
+            finish(false)
+            return
+        }
+        guard let data = packets.first else { finish(true); return }
         for p in targets {
             guard let c = ports[p.identifier] else { finish(false); return }
-            if !c.properties.contains(.write) && !p.canSendWriteWithoutResponse { finish(false); return }
+            if !c.properties.contains(.write) && !p.canSendWriteWithoutResponse {
+                // Keep the whole frame until every peripheral has space.
+                if !waitingForCapacity {
+                    waitingForCapacity = true
+                    armDeadline()
+                }
+                return
+            }
         }
+        waitingForCapacity = false
+        deadline?.invalidate()
+        packets.removeFirst()
         for p in targets {
-            guard let c = ports[p.identifier] else { continue }
+            guard let c = ports[p.identifier] else { finish(false); return }
             let ack = c.properties.contains(.write)
             if ack { pending.insert(p.identifier) }
             p.writeValue(data, for: c, type: ack ? .withResponse : .withoutResponse)
         }
         if pending.isEmpty { advance() }
-        else {
-            deadline = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                for p in self.targets where self.pending.contains(p.identifier) {
-                    self.ports[p.identifier] = nil
-                    self.central.cancelPeripheralConnection(p)
-                }
-                self.finish(false)
+        else { armDeadline() }
+    }
+
+    func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        guard waitingForCapacity, targets.contains(peripheral) else { return }
+        next()
+    }
+
+    private func armDeadline() {
+        deadline?.invalidate()
+        deadline = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+            guard let self, self.busy else { return }
+            self.record(self.waitingForCapacity ? "Bluetooth занят" : "Нет ответа от лампы")
+            for p in self.targets where self.pending.contains(p.identifier) {
+                self.ports[p.identifier] = nil
+                self.central.cancelPeripheralConnection(p)
             }
+            self.finish(false)
         }
     }
+
     func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
-        guard busy, pending.remove(p.identifier) != nil else { return }
+        guard busy, ports[p.identifier] === characteristic, pending.remove(p.identifier) != nil else { return }
         if let error { failed = true; record(error.localizedDescription) }
         if pending.isEmpty { advance() }
     }
-    private var step: Timer?
+
     private func advance() {
         deadline?.invalidate()
-        step = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: false) { [weak self] _ in self?.next() }
+        let pause = currentAction == .on ? 0.35 : 0.15
+        step = Timer.scheduledTimer(withTimeInterval: pause, repeats: false) { [weak self] _ in
+            self?.next()
+        }
     }
+
     private func finish(_ ok: Bool) {
         deadline?.invalidate()
         step?.invalidate()
+        waitingForCapacity = false
         pending.removeAll()
+        packets.removeAll()
         busy = false
-        notice = ok ? "Отправлено: \(targets.count). Проверьте свет." : "Сбой отправки. Проверьте группу."
-        record(notice)
+        if ok {
+            progress = "Отправлено • \(targets.count) из \(group.count)"
+        } else {
+            progress = queued?.action == .off ? "Прервано для выключения" : "Сбой отправки. Проверьте подключение."
+        }
+        record(currentLabel + " • " + progress)
         targets.removeAll()
+        let following = queued
+        queued = nil
+        // Never replay an on/color request after a link failure or reconnect.
+        if let following, ok || following.action == .off { begin(following) }
     }
 }
 
@@ -269,7 +375,6 @@ struct Panel: View {
     @State private var storageError = false
 
     private var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
-    private var locked: Bool { lights.ports.isEmpty || lights.busy }
 
     // Presets and preview always use the visible hue, independent of slider direction.
     private func reflect(_ value: Double) -> Double {
@@ -377,6 +482,43 @@ struct Panel: View {
         } header: { Text("Пресеты") }
     }
 
+    private var controls: some View {
+        VStack(spacing: 10) {
+            HStack {
+                if lights.busy || (!lights.ready && !lights.group.isEmpty) {
+                    ProgressView().controlSize(.small)
+                }
+                if lights.busy || !lights.progress.isEmpty {
+                    Text(lights.progress)
+                } else if lights.group.isEmpty {
+                    Text(lights.scanning ? "Ищу лампы…" : "Выберите лампы ниже")
+                } else {
+                    Text("Готово ламп: \(lights.ports.count) из \(lights.group.count)")
+                }
+                Spacer()
+            }.font(.footnote).foregroundStyle(.secondary)
+            Button(action: apply) {
+                Label("Применить ко всей группе", systemImage: "lightbulb.2.fill")
+                    .frame(maxWidth: .infinity, minHeight: 34)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(!lights.ready)
+            HStack {
+                Button { lights.power(true) } label: {
+                    Text("Включить").frame(maxWidth: .infinity, minHeight: 34)
+                }.disabled(!lights.ready)
+                Button { lights.power(false) } label: {
+                    Text("Выключить").frame(maxWidth: .infinity, minHeight: 34)
+                }.disabled(lights.ports.isEmpty)
+            }.buttonStyle(.bordered)
+            if !lights.ready && !lights.group.isEmpty {
+                Text("Жду всю группу. Если лампа недоступна, нажмите на неё в списке, чтобы убрать из группы.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var palette: some View {
         Section {
             RoundedRectangle(cornerRadius: 18)
@@ -389,12 +531,7 @@ struct Panel: View {
                 LabeledContent("Яркость", value: "\(Int(level))%")
                 Slider(value: $level, in: 1...100, step: 1).tint(tint)
             }
-            Button("Применить ко всей группе", action: apply).disabled(locked)
-            HStack {
-                Button("Включить") { lights.send([[126,4,4,240,0,1,255,0,239]], label: "Включение") }
-                Spacer()
-                Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
-            }.buttonStyle(.bordered).disabled(locked)
+            controls
         } header: { Text("Предпросмотр") }
     }
 
@@ -418,6 +555,11 @@ struct Panel: View {
                                     Text(lights.status[p.identifier] ?? "").font(.caption).foregroundStyle(.secondary)
                                 }
                             }
+                        }
+                    }
+                    ForEach(lights.missingDevices, id: \.self) { id in
+                        Button("Убрать недоступную лампу · \(id.uuidString.suffix(4))") {
+                            lights.forgetMissing(id)
                         }
                     }
                 } footer: { Text(lights.notice) }
