@@ -6,11 +6,11 @@
 
 ## Запуск на Mac
 
-Понадобятся Xcode 15 или новее и физическое устройство с iOS или iPadOS 16 или новее. Если установлен GitHub CLI, войдите в аккаунт через `gh auth login`, затем выполните
+Понадобятся Xcode 15 или новее и физическое устройство с iOS или iPadOS 16 или новее. Выполните в терминале на Mac
 
 ```sh
-gh repo clone Lepridude/Luma
-cd Luma
+git clone https://github.com/Lepridude/podsvetochka.git
+cd podsvetochka
 open Luma.xcodeproj
 ```
 
