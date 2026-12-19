@@ -1,0 +1,232 @@
+import SwiftUI
+import CoreBluetooth
+
+@main
+struct LumaApp: App {
+    var body: some Scene { WindowGroup { Panel() } }
+}
+
+final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+    private var central: CBCentralManager!
+    @Published var devices = [CBPeripheral]()
+    @Published var status = [UUID:String]()
+    @Published var ports = [UUID:CBCharacteristic]()
+    @Published var notice = "Подготовка Bluetooth…"
+    @Published var scanning = false
+    @Published var busy = false
+    @Published var log = [String]()
+    private var stop: Timer?
+    private var targets = [CBPeripheral]()
+    private var packets = [Data]()
+    private var pending = Set<UUID>()
+    private var deadline: Timer?
+    private var failed = false
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: .main)
+    }
+    func record(_ message: String) {
+        log.insert(Date().formatted(date: .omitted, time: .standard) + "  " + message, at: 0)
+        log = Array(log.prefix(60))
+    }
+    func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        if central.state == .poweredOn { notice = "Нажмите «Поиск» рядом с лампами" }
+        else {
+            scanning = false
+            devices.removeAll()
+            ports.removeAll()
+            status.removeAll()
+            if busy { finish(false) }
+            notice = central.state == .unauthorized ? "Разрешите Bluetooth для Luma в Настройках" : "Bluetooth недоступен"
+        }
+    }
+    func scan() {
+        guard central.state == .poweredOn else { return }
+        stop?.invalidate()
+        if scanning {
+            central.stopScan()
+            scanning = false
+            notice = "Найдено устройств OA20: \(devices.count)"
+            return
+        }
+        devices.removeAll { $0.state == .disconnected }
+        scanning = true
+        notice = "Ищу OA20…"
+        central.scanForPeripherals(withServices: nil)
+        stop = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
+            if self?.scanning == true { self?.scan() }
+        }
+    }
+    func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String:Any], rssi RSSI: NSNumber) {
+        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""
+        guard name.uppercased().contains("OA20"), !devices.contains(where: { $0.identifier == p.identifier }) else { return }
+        devices.append(p)
+        status[p.identifier] = "Нажмите для подключения"
+        record("Найдено: " + name)
+    }
+    func toggle(_ p: CBPeripheral) {
+        if p.state == .disconnected {
+            p.delegate = self
+            status[p.identifier] = "Подключение…"
+            central.connect(p)
+        } else {
+            ports[p.identifier] = nil
+            central.cancelPeripheralConnection(p)
+            status[p.identifier] = "Отключение…"
+        }
+    }
+    func centralManager(_ central: CBCentralManager, didConnect p: CBPeripheral) {
+        status[p.identifier] = "Проверка…"
+        p.discoverServices(nil)
+    }
+    func centralManager(_ central: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        status[p.identifier] = "Ошибка подключения"
+        record(error?.localizedDescription ?? "Нет связи")
+    }
+    func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        ports[p.identifier] = nil
+        status[p.identifier] = "Отключено"
+        record("Отключено • " + String(p.identifier.uuidString.suffix(4)))
+        if targets.contains(p) && busy { finish(false) }
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        status[p.identifier] = "Канал FFF3 не найден"
+        for service in p.services ?? [] { p.discoverCharacteristics(nil, for: service) }
+        if let error { record(error.localizedDescription) }
+    }
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        if let error { record(error.localizedDescription) }
+        for c in service.characteristics ?? [] {
+            let writable = c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse)
+            record("\(p.identifier.uuidString.suffix(4))  \(service.uuid) / \(c.uuid)" + (writable ? " • запись" : ""))
+            if service.uuid == CBUUID(string:"FFF0"), c.uuid == CBUUID(string:"FFF3"), writable, p.state == .connected {
+                ports[p.identifier] = c
+                status[p.identifier] = "В группе • FFF3"
+            }
+        }
+    }
+    func send(_ frames: [[UInt8]], label: String) {
+        guard !busy, !ports.isEmpty else { return }
+        targets = devices.filter { ports[$0.identifier] != nil }
+        guard targets.count == ports.count else { return }
+        busy = true
+        failed = false
+        packets = frames.map { Data($0) }
+        record(label + " • ламп: \(targets.count)")
+        next()
+    }
+    private func next() {
+        guard busy else { return }
+        guard !failed, targets.allSatisfy({ $0.state == .connected && ports[$0.identifier] != nil }) else { finish(false); return }
+        if packets.isEmpty { finish(true); return }
+        let data = packets.removeFirst()
+        for p in targets {
+            guard let c = ports[p.identifier] else { finish(false); return }
+            if !c.properties.contains(.write) && !p.canSendWriteWithoutResponse { finish(false); return }
+        }
+        for p in targets {
+            guard let c = ports[p.identifier] else { continue }
+            let ack = c.properties.contains(.write)
+            if ack { pending.insert(p.identifier) }
+            p.writeValue(data, for: c, type: ack ? .withResponse : .withoutResponse)
+        }
+        if pending.isEmpty { advance() }
+        else {
+            deadline = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                for p in self.targets where self.pending.contains(p.identifier) {
+                    self.ports[p.identifier] = nil
+                    self.central.cancelPeripheralConnection(p)
+                }
+                self.finish(false)
+            }
+        }
+    }
+    func peripheral(_ p: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard busy, pending.remove(p.identifier) != nil else { return }
+        if let error { failed = true; record(error.localizedDescription) }
+        if pending.isEmpty { advance() }
+    }
+    private var step: Timer?
+    private func advance() {
+        deadline?.invalidate()
+        step = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: false) { [weak self] _ in self?.next() }
+    }
+    private func finish(_ ok: Bool) {
+        deadline?.invalidate()
+        step?.invalidate()
+        pending.removeAll()
+        busy = false
+        notice = ok ? "Отправлено: \(targets.count). Проверьте свет." : "Сбой отправки. Проверьте группу."
+        record(notice)
+        targets.removeAll()
+    }
+}
+
+struct Panel: View {
+    @StateObject private var lights = Lights()
+    @State private var hue = 0.075
+    @State private var saturation = 0.72
+    @State private var level = 55.0
+    @State private var enabled = false
+    var tint: Color { Color(hue: hue, saturation: saturation, brightness: 1) }
+    var locked: Bool { !enabled || lights.ports.isEmpty || lights.busy }
+    func apply() {
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0
+        guard UIColor(hue: CGFloat(hue), saturation: CGFloat(saturation), brightness: 1, alpha: 1).getRed(&r, green: &g, blue: &b, alpha: nil) else { return }
+        let rgb = [r,g,b].map { UInt8(($0 * 255).rounded()) }
+        lights.send([[126,0,5,3] + rgb + [0,239], [126,4,1,UInt8(level),1,255,255,0,239]], label: "Цвет \(rgb) • \(Int(level))%")
+    }
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        Text("В группе · \(lights.ports.count)").font(.headline)
+                        Spacer()
+                        Button(lights.scanning ? "Стоп" : "Поиск") { lights.scan() }
+                    }
+                    ForEach(lights.devices, id: \.identifier) { p in
+                        Button { lights.toggle(p) } label: {
+                            HStack {
+                                Image(systemName: lights.ports[p.identifier] == nil ? "circle" : "checkmark.circle.fill")
+                                VStack(alignment: .leading) {
+                                    Text((p.name ?? "OA20") + " · " + String(p.identifier.uuidString.suffix(4)))
+                                    Text(lights.status[p.identifier] ?? "").font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                } footer: { Text(lights.notice) }
+                .disabled(lights.busy)
+                Section {
+                    RoundedRectangle(cornerRadius: 18)
+                        .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
+                        .opacity(0.18 + level/125).frame(height: 95)
+                    Slider(value: $hue).tint(tint).accessibilityLabel("Оттенок")
+                        .background(LinearGradient(colors: (0...12).map { Color(hue: Double($0)/12, saturation: 1, brightness: 1) }, startPoint: .leading, endPoint: .trailing).frame(height: 10).clipShape(Capsule()))
+                    VStack {
+                        LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
+                        Slider(value: $saturation).tint(tint)
+                        LabeledContent("Яркость", value: "\(Int(level))%")
+                        Slider(value: $level, in: 1...100, step: 1).tint(tint)
+                    }
+                    Button("Применить ко всей группе", action: apply).disabled(locked)
+                    HStack {
+                        Button("Включить") { lights.send([[126,4,4,240,0,1,255,0,239]], label: "Включение") }
+                        Spacer()
+                        Button("Выключить") { lights.send([[126,4,4,0,0,0,255,0,239]], label: "Выключение") }
+                    }.buttonStyle(.bordered).disabled(locked)
+                } header: { Text("Предпросмотр") }
+                Section {
+                    Toggle("Тестовый профиль OA21", isOn: $enabled).disabled(lights.busy)
+                } footer: { Text("Совместимость с OA20 не подтверждена. Сначала проверьте одну лампу. Команда цвета может включить свет.") }
+                DisclosureGroup("Журнал Bluetooth") {
+                    Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
+                    ShareLink(item: lights.log.joined(separator: "\n"))
+                }
+            }.navigationTitle("Luma").preferredColorScheme(.dark)
+        }
+    }
+}
