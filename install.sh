@@ -20,7 +20,7 @@ read_setting() {
 }
 team=""
 bundle=""
-for path in "$PWD" "$HOME/Desktop/Luma-02" "$HOME/Desktop/podsvetochka" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
+for path in "$PWD" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
     file="$path/$project/project.pbxproj"
     [[ -f "$file" ]] || continue
     team=$(read_setting "$file" DEVELOPMENT_TEAM)
@@ -33,30 +33,63 @@ echo "Ищу подключённый iPhone…"
 device=$(xcrun xcdevice list --timeout 5 | xcrun swift -e '
 import Foundation
 struct Device: Decodable {
-    let simulator: Bool
-    let available: Bool
-    let identifier: String
-    let modelCode: String?
+    let simulator, available: Bool?
+    let identifier, modelCode, modelName: String?
 }
 let input = FileHandle.standardInput.readDataToEndOfFile()
 let list = try JSONDecoder().decode([Device].self, from: input)
-let phones = list.filter { !$0.simulator && $0.available && ($0.modelCode?.hasPrefix("iPhone") == true) }
-if phones.count == 1 { print(phones[0].identifier) }
+let phones = Set(list.compactMap { device -> String? in
+    guard device.simulator == false, device.available == true,
+          (device.modelCode ?? device.modelName ?? "").hasPrefix("iPhone") else { return nil }
+    return device.identifier
+})
+if phones.count == 1, let id = phones.first { print(id) }
 ') || fallback "Не удалось получить список устройств."
 [[ -n "$device" ]] || fallback "Подключите один разблокированный iPhone к Mac."
 
-echo "Собираю Luma…"
-build="$PWD/build/Phone"
+echo "Собираю Luma 0.3.0…"
+build="$PWD/build/Phone-030"
 xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
     -destination "platform=iOS,id=$device" -derivedDataPath "$build" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle" build \
     || fallback "Xcode не смог собрать или подписать приложение."
 app="$build/Build/Products/Debug-iphoneos/Luma.app"
-icon=$(plutil -extract CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName raw "$app/Info.plist") \
-    || fallback "Не удалось проверить иконку приложения."
-[[ "$icon" == AppIcon && -s "$app/Assets.car" ]] || fallback "В сборке не найден каталог AppIcon."
-echo "Иконка AppIcon найдена. Устанавливаю Luma…"
+plist() { plutil -extract "$1" raw "$app/Info.plist"; }
+version=$(plist CFBundleShortVersionString) || fallback "Не удалось прочитать версию сборки."
+[[ "$version" == 0.3.0 && "$(plist CFBundleVersion)" == 4 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
+    || fallback "Не совпала версия или идентификатор приложения."
+[[ "$(plist CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" == AppIcon && -s "$app/Assets.car" ]] \
+    || fallback "В сборке не найден каталог AppIcon."
+[[ "$(plist UILaunchStoryboardName)" == LaunchScreen && -d "$app/LaunchScreen.storyboardc" ]] \
+    || fallback "В сборке нет экрана запуска с лампочкой."
+echo "Проверены версия $version, иконка и экран запуска. Устанавливаю на iPhone…"
 xcrun devicectl device install app --device "$device" "$app" \
     || fallback "Установка через devicectl не удалась. Для iOS 16 используйте Xcode."
+
+# Read back the installed app, without retaining an inventory of other applications.
+report="$build/installed-$$.json"
+trap 'unlink "$report" 2>/dev/null || true' EXIT
+if xcrun devicectl device info apps --device "$device" --bundle-id "$bundle" --json-output "$report" >/dev/null 2>&1 &&
+   installed=$(BUNDLE="$bundle" xcrun swift -e '
+import Foundation
+struct Report: Decodable {
+    struct Result: Decodable {
+        struct App: Decodable { let bundleIdentifier: String; let version: String? }
+        let apps: [App]
+    }
+    let result: Result
+}
+let data = FileHandle.standardInput.readDataToEndOfFile()
+let report = try JSONDecoder().decode(Report.self, from: data)
+let id = ProcessInfo.processInfo.environment["BUNDLE"]
+if let match = report.result.apps.first(where: { $0.bundleIdentifier == id }), let version = match.version {
+    print(version)
+}
+' < "$report" 2>/dev/null) && [[ -n "$installed" ]]; then
+    [[ "$installed" == "$version" ]] || fallback "iPhone сообщает о другой версии: $installed."
+    echo "iPhone подтвердил установку Luma $version."
+else
+    echo "Установка завершена. Проверьте версию $version в разделе «Журнал Bluetooth»."
+fi
 xcrun devicectl device process launch --device "$device" --terminate-existing "$bundle" \
-    || echo "Приложение установлено. Откройте Luma на iPhone."
+    || echo "Откройте Luma на iPhone."

@@ -638,9 +638,9 @@ struct Panel: View {
 
     private var palette: some View {
         Section {
-            RoundedRectangle(cornerRadius: 18)
+            RoundedRectangle(cornerRadius: 14)
                 .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
-                .opacity(0.18 + level/125).frame(height: 95)
+                .opacity(0.18 + level/125).frame(height: 52)
             spectrum
             VStack {
                 LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
@@ -649,69 +649,73 @@ struct Panel: View {
                 Slider(value: $level, in: 1...100, step: 1).tint(tint)
             }
             controls
-        } header: { Text("Предпросмотр") }
+        }
     }
 
     var body: some View {
-        NavigationStack {
-            List {
-                palette
-                presetSection
-                Section {
-                    HStack {
-                        Text("В группе · \(lights.ports.count)").font(.headline)
-                        Spacer()
-                        Button(lights.scanning ? "Стоп" : "Поиск") { lights.scan() }
-                    }
-                    ForEach(lights.devices, id: \.identifier) { p in
-                        Button { lights.toggle(p) } label: {
-                            HStack {
-                                Image(systemName: lights.ports[p.identifier] == nil ? "circle" : "checkmark.circle.fill")
-                                VStack(alignment: .leading) {
-                                    Text((p.name ?? "OA20") + " · " + String(p.identifier.uuidString.suffix(4)))
-                                    Text(lights.status[p.identifier] ?? "").font(.caption).foregroundStyle(.secondary)
-                                }
+        List {
+            palette
+            presetSection
+            Section {
+                HStack {
+                    Text("В группе · \(lights.ports.count)").font(.headline)
+                    Spacer()
+                    Button(lights.scanning ? "Стоп" : "Поиск") { lights.scan() }
+                }
+                ForEach(lights.devices, id: \.identifier) { p in
+                    Button { lights.toggle(p) } label: {
+                        HStack {
+                            Image(systemName: lights.ports[p.identifier] == nil ? "circle" : "checkmark.circle.fill")
+                            VStack(alignment: .leading) {
+                                Text((p.name ?? "OA20") + " · " + String(p.identifier.uuidString.suffix(4)))
+                                Text(lights.status[p.identifier] ?? "").font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }
-                    ForEach(lights.missingDevices, id: \.self) { id in
-                        Button("Убрать недоступную лампу · \(id.uuidString.suffix(4))") {
-                            lights.forgetMissing(id)
-                        }
-                    }
-                } footer: { Text(lights.notice) }
-                .disabled(lights.busy)
-                Section {
-                    Toggle("Зеркальная палитра", isOn: $mirror)
                 }
-                DisclosureGroup("Журнал Bluetooth") {
-                    if lights.log.isEmpty {
-                        Text("Пока нет событий").foregroundStyle(.secondary)
-                    } else {
-                        Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
-                        ShareLink(item: lights.log.joined(separator: "\n"))
+                ForEach(lights.missingDevices, id: \.self) { id in
+                    Button("Убрать недоступную лампу · \(id.uuidString.suffix(4))") {
+                        lights.forgetMissing(id)
                     }
                 }
+            } footer: { Text(lights.notice) }
+            .disabled(lights.busy)
+            Section {
+                Toggle("Зеркальная палитра", isOn: $mirror)
             }
-            .navigationTitle("Luma")
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    HStack(spacing: 7) {
-                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.1")
-                            .font(.caption).foregroundStyle(.secondary)
-                        Image("LumaBadge").resizable().frame(width: 32, height: 32)
-                            .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
-                    }
+            DisclosureGroup("Журнал Bluetooth") {
+                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.0"))
+                    .font(.caption).foregroundStyle(.secondary)
+                if lights.log.isEmpty {
+                    Text("Пока нет событий").foregroundStyle(.secondary)
+                } else {
+                    Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
+                    ShareLink(item: lights.log.joined(separator: "\n"))
                 }
             }
-            .onAppear { lights.setForeground(scenePhase != .background) }
-            .onChange(of: scenePhase) { phase in
-                if phase != .inactive { lights.setForeground(phase == .active) }
-            }
-            .preferredColorScheme(.dark)
-            .alert("Не удалось сохранить пресеты", isPresented: $storageError) {
-                Button("ОК", role: .cancel) {}
-            }
+        }
+        .listStyle(.insetGrouped)
+        .modifier(CompactList())
+        .onAppear { lights.setForeground(scenePhase != .background) }
+        .onChange(of: scenePhase) { phase in
+            if phase != .inactive { lights.setForeground(phase == .active) }
+        }
+        .preferredColorScheme(.dark)
+        .alert("Не удалось сохранить пресеты", isPresented: $storageError) {
+            Button("ОК", role: .cancel) {}
+        }
+    }
+}
+
+private struct CompactList: ViewModifier {
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content
+                .contentMargins(.top, 6, for: .scrollContent)
+                .listSectionSpacing(12)
+        } else {
+            content
         }
     }
 }
