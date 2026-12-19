@@ -15,7 +15,9 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     @Published var scanning = false
     @Published var busy = false
     @Published var log = [String]()
-    private var stop: Timer?
+    private var foreground = true
+    private var checks = [UUID:Timer]()
+    private var incompatible = Set<UUID>()
     private var targets = [CBPeripheral]()
     private var packets = [Data]()
     private var pending = Set<UUID>()
@@ -27,10 +29,18 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         central = CBCentralManager(delegate: self, queue: .main)
     }
     func record(_ message: String) {
-        log.insert(Date().formatted(date: .omitted, time: .standard) + "  " + message, at: 0)
-        log = Array(log.prefix(60))
+        let stamp = Date().formatted(date: .omitted, time: .standard)
+        log = ["\(stamp)  \(message)"] + Array(log.prefix(4))
     }
-    // Remember only devices selected by the user that exposed the expected write channel.
+
+    // A deliberate disconnect opts this particular lamp out across scans and launches.
+    private static let ignoredKey = "lights.oa20.ignored.v1"
+    private var ignored = Set((UserDefaults.standard.stringArray(forKey: Lights.ignoredKey) ?? [])
+        .compactMap { UUID(uuidString: $0) }) {
+        didSet {
+            UserDefaults.standard.set(ignored.map { $0.uuidString }.sorted(), forKey: Lights.ignoredKey)
+        }
+    }
     private static let groupKey = "lights.oa20.group.v1"
     @Published private var saved = Set((UserDefaults.standard.stringArray(forKey: Lights.groupKey) ?? [])
         .compactMap { UUID(uuidString: $0) }) {
@@ -46,7 +56,9 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             resumeConnections()
             return
         }
-        stop?.invalidate()
+        for check in checks.values { check.invalidate() }
+        checks.removeAll()
+        incompatible.removeAll()
         for retry in retries.values { retry.invalidate() }
         retries.removeAll()
         selected.removeAll()
@@ -60,8 +72,14 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         notice = central.state == .unauthorized ? "Разрешите Bluetooth для Luma в Настройках" : "Bluetooth недоступен"
     }
 
-    func resumeConnections() {
-        guard central.state == .poweredOn else { return }
+    func setForeground(_ active: Bool) {
+        foreground = active
+        if active { resumeConnections() }
+        else if scanning { stopSearch() }
+    }
+
+    private func resumeConnections() {
+        guard foreground, central.state == .poweredOn else { return }
         let missing = saved.subtracting(devices.map { $0.identifier })
         if !missing.isEmpty {
             devices.append(contentsOf: central.retrievePeripherals(withIdentifiers: Array(missing)))
@@ -69,45 +87,55 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         for p in devices where saved.contains(p.identifier) && !selected.contains(p.identifier) {
             connect(p)
         }
-        // Also look for new OA20 lamps when the saved group is already known.
-        if !scanning && !busy { scan() }
-        else if !scanning { updateNotice() }
+        if !scanning { startSearch() }
     }
 
     private func updateNotice() {
-        if scanning { notice = "Ищу OA20…" }
-        else if !ports.isEmpty { notice = "Нажмите на лампу, чтобы отключить её и убрать из автоподключения." }
-        else if !selected.isEmpty { notice = "Ожидаю лампы. Нажмите на лампу для отмены." }
-        else if devices.isEmpty { notice = "Лампы не найдены. Проверьте питание и повторите поиск." }
-        else { notice = "Выберите лампы. Luma запомнит их для автоподключения." }
+        if !ports.isEmpty { notice = "Нажмите на лампу, чтобы отключить автоподключение к ней." }
+        else if !selected.isEmpty { notice = "Подключаю лампы… Нажмите на лампу для отмены." }
+        else if !devices.isEmpty { notice = "Нажмите на отключённую лампу для повторного подключения." }
+        else if scanning { notice = "Ищу лампы OA20 рядом…" }
+        else { notice = "Поиск остановлен" }
     }
 
     func scan() {
         guard central.state == .poweredOn else { return }
-        stop?.invalidate()
-        if scanning {
-            central.stopScan()
-            scanning = false
-            updateNotice()
-            return
-        }
+        if scanning { stopSearch() } else { startSearch() }
+    }
+
+    private func stopSearch() {
+        if central.state == .poweredOn { central.stopScan() }
+        scanning = false
+        updateNotice()
+    }
+
+    private func startSearch() {
+        guard foreground, central.state == .poweredOn, !scanning else { return }
         devices.removeAll { $0.state == .disconnected && !selected.contains($0.identifier) }
         scanning = true
-        updateNotice()
+        // Default duplicate filtering keeps this running for lamps switched on later.
         central.scanForPeripherals(withServices: nil)
-        stop = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self] _ in
-            if self?.scanning == true { self?.scan() }
-        }
+        updateNotice()
     }
 
     func centralManager(_ central: CBCentralManager, didDiscover p: CBPeripheral, advertisementData: [String:Any], rssi RSSI: NSNumber) {
-        let name = advertisementData[CBAdvertisementDataLocalNameKey] as? String ?? p.name ?? ""
-        guard scanning, saved.contains(p.identifier) || name.uppercased().contains("OA20"),
-              !devices.contains(where: { $0.identifier == p.identifier }) else { return }
-        devices.append(p)
-        status[p.identifier] = "Нажмите для подключения"
-        record("Найдено: " + name)
-        if saved.contains(p.identifier) { connect(p) }
+        let id = p.identifier
+        let names = [advertisementData[CBAdvertisementDataLocalNameKey] as? String, p.name]
+        let matches = names.compactMap { $0 }.contains { name in
+            let key = name.uppercased().filter { $0.isLetter || $0.isNumber }
+            return key.contains("OA20")
+        }
+        guard scanning, saved.contains(id) || matches else { return }
+        if !devices.contains(where: { $0.identifier == id }) {
+            devices.append(p)
+        }
+        guard !selected.contains(id) else { return }
+        if ignored.contains(id) || incompatible.contains(id) {
+            status[id] = ignored.contains(id) ? "Отключено • нажмите для подключения" : "Нет канала FFF3"
+            updateNotice()
+            return
+        }
+        connect(p)
     }
 
     private func connect(_ p: CBPeripheral) {
@@ -115,15 +143,22 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         if !busy { progress = "" }
         selected.insert(p.identifier)
         p.delegate = self
-        status[p.identifier] = saved.contains(p.identifier) ? "Автоподключение…" : "Подключение…"
-        // Core Bluetooth keeps the request pending until the lamp is in range.
+        status[p.identifier] = "Автоподключение…"
+        if !saved.contains(p.identifier) { checkTimeout(p) }
         central.connect(p)
         updateNotice()
     }
 
     func toggle(_ p: CBPeripheral) {
         let id = p.identifier
-        guard selected.contains(id) || saved.contains(id) else { connect(p); return }
+        if !selected.contains(id) && !saved.contains(id) {
+            ignored.remove(id)
+            incompatible.remove(id)
+            connect(p)
+            return
+        }
+        ignored.insert(id)
+        checks.removeValue(forKey: id)?.invalidate()
         progress = ""
         selected.remove(id)
         saved.remove(id)
@@ -144,27 +179,30 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             return
         }
         status[p.identifier] = "Проверка…"
-        p.discoverServices(nil)
+        checkTimeout(p)
+        p.discoverServices([CBUUID(string: "FFF0")])
     }
 
     private func connectionLost(_ p: CBPeripheral, error: Error?) {
         guard devices.contains(where: { $0 === p }) else { return }
         let id = p.identifier
+        checks.removeValue(forKey: id)?.invalidate()
         ports[id] = nil
         if targets.contains(p) && busy { finish(false) }
         else if selected.contains(id) { progress = "" }
         record(error?.localizedDescription ?? "Отключено • " + String(id.uuidString.suffix(4)))
-        if wantsConnection(p) && saved.contains(id) {
+        if wantsConnection(p) && !ignored.contains(id) {
             status[id] = "Восстанавливаю связь…"
             retries[id]?.invalidate()
             retries[id] = Timer.scheduledTimer(withTimeInterval: 3, repeats: false) { [weak self, weak p] _ in
                 guard let self, let p, self.wantsConnection(p) else { return }
                 self.retries[id] = nil
-                self.connect(p)
+                if self.foreground { self.connect(p) }
+                else { self.selected.remove(id) }
             }
         } else {
             selected.remove(id)
-            status[id] = "Отключено"
+            status[id] = incompatible.contains(id) ? "Нет канала FFF3" : "Отключено"
         }
         updateNotice()
     }
@@ -175,25 +213,55 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         connectionLost(p, error: error)
     }
+    private func checkTimeout(_ p: CBPeripheral) {
+        let id = p.identifier
+        checks[id]?.invalidate()
+        checks[id] = Timer.scheduledTimer(withTimeInterval: 12, repeats: false) { [weak self, weak p] _ in
+            guard let self, let p, self.wantsConnection(p), self.ports[id] == nil else { return }
+            self.record("Нет ответа • " + String(id.uuidString.suffix(4)))
+            self.central.cancelPeripheralConnection(p)
+        }
+    }
+
+    private func rejectChannel(_ p: CBPeripheral, error: Error?) {
+        let id = p.identifier
+        checks.removeValue(forKey: id)?.invalidate()
+        if let error {
+            record(error.localizedDescription)
+        } else {
+            incompatible.insert(id)
+            selected.remove(id)
+            saved.remove(id)
+            record("Нет канала FFF3 • " + String(id.uuidString.suffix(4)))
+        }
+        central.cancelPeripheralConnection(p)
+        updateNotice()
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard wantsConnection(p) else { return }
-        status[p.identifier] = "Канал FFF3 не найден"
-        for service in p.services ?? [] { p.discoverCharacteristics(nil, for: service) }
-        if let error { record(error.localizedDescription) }
-    }
-    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard wantsConnection(p) else { return }
-        if let error { record(error.localizedDescription) }
-        for c in service.characteristics ?? [] {
-            let writable = c.properties.contains(.write) || c.properties.contains(.writeWithoutResponse)
-            record("\(p.identifier.uuidString.suffix(4))  \(service.uuid) / \(c.uuid)" + (writable ? " • запись" : ""))
-            if service.uuid == CBUUID(string:"FFF0"), c.uuid == CBUUID(string:"FFF3"), writable, p.state == .connected {
-                ports[p.identifier] = c
-                saved.insert(p.identifier)
-                status[p.identifier] = "В группе • Автоподключение"
-                updateNotice()
-            }
+        guard error == nil, let service = p.services?.first(where: { $0.uuid == CBUUID(string: "FFF0") }) else {
+            rejectChannel(p, error: error)
+            return
         }
+        p.discoverCharacteristics([CBUUID(string: "FFF3")], for: service)
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard wantsConnection(p), p.state == .connected, service.uuid == CBUUID(string: "FFF0") else { return }
+        guard error == nil, let port = service.characteristics?.first(where: {
+            $0.uuid == CBUUID(string: "FFF3") && ($0.properties.contains(.write) || $0.properties.contains(.writeWithoutResponse))
+        }) else {
+            rejectChannel(p, error: error)
+            return
+        }
+        let id = p.identifier
+        checks.removeValue(forKey: id)?.invalidate()
+        ports[id] = port
+        saved.insert(id)
+        status[id] = "В группе • Автоподключение"
+        record("Подключено • " + String(id.uuidString.suffix(4)))
+        updateNotice()
     }
     // A group command must cover the complete selection, even during reconnection.
     var group: Set<UUID> { saved.union(selected) }
@@ -204,6 +272,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     func forgetMissing(_ id: UUID) {
         guard !busy, missingDevices.contains(id) else { return }
+        ignored.insert(id)
         saved.remove(id)
         progress = ""
         updateNotice()
@@ -568,13 +637,27 @@ struct Panel: View {
                     Toggle("Зеркальная палитра", isOn: $mirror)
                 }
                 DisclosureGroup("Журнал Bluetooth") {
-                    Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
-                    ShareLink(item: lights.log.joined(separator: "\n"))
+                    if lights.log.isEmpty {
+                        Text("Пока нет событий").foregroundStyle(.secondary)
+                    } else {
+                        Text(lights.log.joined(separator: "\n")).font(.caption.monospaced()).textSelection(.enabled)
+                        ShareLink(item: lights.log.joined(separator: "\n"))
+                    }
                 }
             }
             .navigationTitle("Luma")
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    HStack(spacing: 7) {
+                        Text(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Image("LumaBadge").resizable().frame(width: 32, height: 32)
+                            .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
+                    }
+                }
+            }
             .onChange(of: scenePhase) { phase in
-                if phase == .active { lights.resumeConnections() }
+                if phase != .inactive { lights.setForeground(phase == .active) }
             }
             .preferredColorScheme(.dark)
             .alert("Не удалось сохранить пресеты", isPresented: $storageError) {
