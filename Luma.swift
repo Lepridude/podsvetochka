@@ -12,7 +12,9 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     @Published var status = [UUID:String]()
     @Published var ports = [UUID:CBCharacteristic]()
     @Published var notice = "Подготовка Bluetooth…"
-    @Published var scanning = false
+    @Published private(set) var scanning = false
+    @Published private(set) var bluetoothReady = false
+    @Published private var hasSearched = false
     @Published var busy = false
     @Published var log = [String]()
     private var foreground = true
@@ -34,7 +36,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         log = ["\(stamp)  \(message)"] + Array(log.prefix(4))
     }
 
-    // A tap pauses the lamp only until the next search or foreground session.
+    // A tap pauses the lamp only until the next manual search.
     private var paused = Set<UUID>()
     private static let groupKey = "lights.oa20.group.v1"
     @Published private var saved = Set((UserDefaults.standard.stringArray(forKey: Lights.groupKey) ?? [])
@@ -49,10 +51,12 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private static let discoveryLimit = 3
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        if central.state == .poweredOn {
-            resumeConnections()
+        bluetoothReady = central.state == .poweredOn
+        if bluetoothReady {
+            updateNotice()
             return
         }
+        hasSearched = false
         searchRefresh?.invalidate()
         for check in checks.values { check.invalidate() }
         checks.removeAll()
@@ -74,7 +78,10 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     func setForeground(_ active: Bool) {
         foreground = active
         if active {
-            resumeConnections()
+            // Recover existing connections only. Discovery always requires a tap.
+            guard bluetoothReady else { return }
+            for p in devices where selected.contains(p.identifier) { connect(p) }
+            updateNotice()
         } else {
             liveQueue.removeAll()
             commands.removeAll { $0.action != .off }
@@ -88,21 +95,12 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         }
     }
 
-    private func resumeConnections() {
-        guard foreground, central.state == .poweredOn else { return }
-        let missing = saved.subtracting(devices.map { $0.identifier })
-        if !missing.isEmpty {
-            devices.append(contentsOf: central.retrievePeripherals(withIdentifiers: Array(missing)))
-        }
-        startSearch()
-    }
-
     private func updateNotice() {
-        if !ports.isEmpty { notice = "Нажатие на лампу отключит её до нового поиска или возвращения в Luma." }
+        if !ports.isEmpty { notice = "Нажатие на лампу отключит её до следующего поиска." }
         else if !selected.isEmpty { notice = "Подключаю лампы… Нажмите на лампу для отмены." }
         else if !devices.isEmpty { notice = "Нажмите на отключённую лампу для повторного подключения." }
         else if scanning { notice = "Ищу лампы OA20 рядом…" }
-        else { notice = "Поиск остановлен" }
+        else { notice = "Нажмите «Поиск», чтобы найти лампы OA20." }
     }
 
     func scan() {
@@ -119,6 +117,11 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     private func startSearch() {
         guard foreground, central.state == .poweredOn else { return }
+        hasSearched = true
+        let missing = saved.subtracting(devices.map { $0.identifier })
+        if !missing.isEmpty {
+            devices.append(contentsOf: central.retrievePeripherals(withIdentifiers: Array(missing)))
+        }
         paused.removeAll()
         attempts.removeAll()
         incompatible.removeAll()
@@ -301,7 +304,6 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             guard let self, let p, self.wantsConnection(p) else { return }
             self.retries[id] = nil
             if self.foreground { self.connect(p) }
-            else { self.selected.remove(id) }
         }
     }
 
@@ -361,10 +363,11 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         updateNotice()
     }
     // A group command must cover the complete selection, even during reconnection.
-    var group: Set<UUID> { saved.union(selected) }
+    var group: Set<UUID> { hasSearched ? saved.union(selected) : [] }
     var ready: Bool { !group.isEmpty && group == Set(ports.keys) }
     var missingDevices: [UUID] {
-        saved.subtracting(devices.map { $0.identifier }).sorted { $0.uuidString < $1.uuidString }
+        guard hasSearched else { return [] }
+        return saved.subtracting(devices.map { $0.identifier }).sorted { $0.uuidString < $1.uuidString }
     }
 
     func forgetMissing(_ id: UUID) {
@@ -795,7 +798,18 @@ struct Panel: View {
                 if lights.busy || !lights.progress.isEmpty {
                     Text(lights.progress)
                 } else if lights.group.isEmpty {
-                    Text(lights.scanning ? "Ищу лампы…" : "Выберите лампы ниже")
+                    if !lights.bluetoothReady {
+                        Text(lights.notice)
+                    } else if lights.scanning {
+                        Text("Ищу лампы…")
+                    } else {
+                        Button { lights.scan() } label: {
+                            Label("Поиск", systemImage: "magnifyingglass")
+                                .frame(minHeight: 36)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.body)
+                    }
                 } else {
                     Text("Готово ламп: \(lights.ports.count) из \(lights.group.count)")
                 }
@@ -848,6 +862,7 @@ struct Panel: View {
                     Text("В группе · \(lights.ports.count)").font(.headline)
                     Spacer()
                     Button(lights.scanning ? "Стоп" : "Поиск") { lights.scan() }
+                        .disabled(!lights.bluetoothReady)
                 }
                 ForEach(lights.devices, id: \.identifier) { p in
                     Button { lights.toggle(p) } label: {
@@ -871,7 +886,7 @@ struct Panel: View {
                 Toggle("Зеркальная палитра", isOn: $mirror)
             }
             DisclosureGroup("Журнал Bluetooth") {
-                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.2"))
+                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.3"))
                     .font(.caption).foregroundStyle(.secondary)
                 if lights.log.isEmpty {
                     Text("Пока нет событий").foregroundStyle(.secondary)

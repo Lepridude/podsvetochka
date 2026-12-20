@@ -13,6 +13,7 @@ final class Group {
         lights = Lights()
         hub = CBCentralManager.instance!
         lights.centralManagerDidUpdateState(hub)
+        lights.scan()
         other.properties = [.writeWithoutResponse]
         add(left, port)
         add(right, other)
@@ -226,5 +227,26 @@ check("A saved preset survives alongside invalid and duplicate records") { _ in
     let presets = Preset.visible(in: data)
     return presets.count == 1 && presets.first?.id == valid.id && presets.first?.name == "Вечер"
         && Preset.visible(in: Data("broken".utf8)).isEmpty
+}
+check("Stop ignores late discoveries and foreground events without dropping the group") { g in
+    let other = CBPeripheral()
+    let count = g.hub.scans
+    g.lights.scan()
+    g.discover(other)
+    g.lights.setForeground(false)
+    g.lights.setForeground(true)
+    g.discover(other)
+    return g.lights.ready && g.hub.scans == count && !g.hub.isScanning &&
+        other.state == .disconnected && g.lights.devices.count == 2
+}
+check("Recovering an active link after background does not discover new lamps") { g in
+    let count = g.hub.scans
+    g.lights.setForeground(false)
+    g.right.state = .disconnected
+    g.lights.centralManager(g.hub, didDisconnectPeripheral: g.right, error: nil)
+    Timer.tick(3)
+    guard g.right.state == .disconnected else { return false }
+    g.lights.setForeground(true)
+    return g.right.state == .connecting && !g.hub.isScanning && g.hub.scans == count
 }
 if failures > 0 { exit(1) }
