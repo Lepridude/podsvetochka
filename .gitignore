@@ -8,3 +8,4 @@ build/
 *.xcarchive
 *.mobileprovision
 *.p12
+/LocalSigning.xcconfig

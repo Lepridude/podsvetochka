@@ -1,0 +1,3 @@
+// Xcode target settings take precedence over these defaults.
+PRODUCT_BUNDLE_IDENTIFIER = local.luma.oa20.f84271
+#include? "LocalSigning.xcconfig"
