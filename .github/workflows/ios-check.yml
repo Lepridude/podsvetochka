@@ -1,0 +1,20 @@
+name: Verify iOS build
+on:
+  push:
+    branches: [check/ios-033]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Luma without signing
+        run: |
+          xcodebuild -version
+          xcodebuild -quiet -project Luma.xcodeproj -scheme Luma -configuration Debug -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - name: Controller scenarios
+        run: bash Tests/run.sh
