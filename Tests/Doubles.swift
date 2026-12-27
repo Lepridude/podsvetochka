@@ -41,19 +41,23 @@ class CBService {var uuid = "FFF0"; var characteristics: [CBCharacteristic]? = [
 extension String {init(string: String){ self = string }}
 class Timer {
     static var active: [Timer] = []
+    static var now = 0.0
+    var repeats = false
     var valid = true
     var delay: Double
     var run: (Timer)->Void
     init(_ delay: Double, _ run: @escaping (Timer)->Void) { self.delay=delay; self.run=run }
     static func scheduledTimer(withTimeInterval t: Double, repeats: Bool, block: @escaping(Timer)->Void) -> Timer {
         let v = Timer(t,block)
+        v.repeats = repeats
         active.append(v)
         return v
     }
     func invalidate(){valid=false}
     static func tick(_ delay: Double){
         guard let t=active.first(where: {$0.valid && $0.delay == delay}) else {fatalError("No timer \(delay)")}
-        t.invalidate()
+        if !t.repeats { t.invalidate() }
+        now += delay
         t.run(t)
     }
 }

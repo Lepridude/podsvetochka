@@ -10,7 +10,8 @@ final class Group {
     init() {
         Timer.active.removeAll()
         UserDefaults.standard.set([], forKey: "lights.oa20.group.v1")
-        lights = Lights()
+        Timer.now = 0
+        lights = Lights(clock: { Timer.now })
         hub = CBCentralManager.instance!
         lights.centralManagerDidUpdateState(hub)
         lights.scan()
