@@ -16,18 +16,48 @@ if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]
 fi
 # Read local settings only. Do not edit the existing checkout or expose signing data.
 read_setting() {
+    [[ -f "$1" ]] || return 0
     tr ';' '\n' < "$1" | sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"?([A-Za-z0-9._-]+)\"?[[:space:]]*$/\\1/p" | sed -n '1p'
 }
-team=""
-bundle=""
-for path in "$PWD" "$HOME/Desktop/Luma-032" "$HOME/Desktop/Luma-031" "$HOME/Desktop/Luma-030" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02" "$HOME/Downloads/Luma" "$HOME/Desktop/Luma"; do
-    file="$path/$project/project.pbxproj"
-    [[ -f "$file" ]] || continue
-    team=$(read_setting "$file" DEVELOPMENT_TEAM)
-    bundle=$(read_setting "$file" PRODUCT_BUNDLE_IDENTIFIER)
-    if [[ -n "$team" && -n "$bundle" ]]; then break; fi
-done
-[[ -n "$team" && -n "$bundle" ]] || fallback "Не нашёл прежние настройки подписи Luma."
+# Prefer an explicit choice in Xcode. Keep both values from the same checkout.
+paths=("$PWD" "$HOME/Desktop/Luma-033" "$HOME/Desktop/Luma-032" "$HOME/Desktop/Luma-031"
+       "$HOME/Desktop/Luma-030" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02"
+       "$HOME/Downloads/Luma" "$HOME/Desktop/Luma")
+find_signing() {
+    local path file app info
+    for path in "${paths[@]}"; do
+        file="$path/$project/project.pbxproj"
+        [[ -f "$file" ]] || continue
+        team=$(read_setting "$file" DEVELOPMENT_TEAM)
+        bundle=$(read_setting "$file" PRODUCT_BUNDLE_IDENTIFIER)
+        if [[ -z "$team" ]]; then team=$(read_setting "$path/LocalSigning.xcconfig" DEVELOPMENT_TEAM); fi
+        if [[ -z "$bundle" ]]; then bundle=$(read_setting "$path/LocalSigning.xcconfig" PRODUCT_BUNDLE_IDENTIFIER); fi
+        if [[ -z "$bundle" ]]; then bundle=$(read_setting "$path/Signing.xcconfig" PRODUCT_BUNDLE_IDENTIFIER); fi
+        if [[ -n "$team" && -n "$bundle" ]]; then return 0; fi
+    done
+
+    # Older installers supplied the team only on the xcodebuild command line.
+    # A signed Luma build still carries its team and actual app identifier.
+    local builds=()
+    for path in "${paths[@]}"; do
+        builds+=("$path"/build/Phone-*/Build/Products/Debug-iphoneos/Luma.app)
+    done
+    builds+=("$HOME"/Library/Developer/Xcode/DerivedData/Luma-*/Build/Products/Debug-iphoneos/Luma.app)
+    for app in "${builds[@]}"; do
+        [[ -d "$app" ]] || continue
+        info=$(codesign -dv --verbose=4 "$app" 2>&1) || continue
+        team=$(printf '%s\n' "$info" | sed -nE 's/^TeamIdentifier=([A-Z0-9]{10})$/\1/p')
+        bundle=$(printf '%s\n' "$info" | sed -nE 's/^Identifier=([A-Za-z0-9.-]+)$/\1/p')
+        if [[ -n "$team" && -n "$bundle" ]]; then return 0; fi
+    done
+    return 1
+}
+
+find_signing || fallback "Откройте Luma → TARGETS → Luma → Signing & Capabilities. Включите Automatically manage signing и выберите свою Personal Team."
+# A local override also applies to Run in Xcode. Never overwrite manual changes.
+if [[ ! -e LocalSigning.xcconfig ]]; then
+    (umask 077; set -C; printf 'DEVELOPMENT_TEAM = %s\nPRODUCT_BUNDLE_IDENTIFIER = %s\n' "$team" "$bundle" > LocalSigning.xcconfig)
+fi
 
 echo "Ищу подключённый iPhone…"
 device=$(xcrun xcdevice list --timeout 5 | xcrun swift -e '
@@ -47,8 +77,8 @@ if phones.count == 1, let id = phones.first { print(id) }
 ') || fallback "Не удалось получить список устройств."
 [[ -n "$device" ]] || fallback "Подключите один разблокированный iPhone к Mac."
 
-echo "Собираю Luma 0.3.3…"
-build="$PWD/build/Phone-033"
+echo "Собираю Luma 0.3.4…"
+build="$PWD/build/Phone-034"
 xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
     -destination "platform=iOS,id=$device" -derivedDataPath "$build" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle" build \
@@ -56,7 +86,7 @@ xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
 app="$build/Build/Products/Debug-iphoneos/Luma.app"
 plist() { plutil -extract "$1" raw "$app/Info.plist"; }
 version=$(plist CFBundleShortVersionString) || fallback "Не удалось прочитать версию сборки."
-[[ "$version" == 0.3.3 && "$(plist CFBundleVersion)" == 7 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
+[[ "$version" == 0.3.4 && "$(plist CFBundleVersion)" == 8 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
     || fallback "Не совпала версия или идентификатор приложения."
 [[ "$(plist CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" == AppIcon && -s "$app/Assets.car" ]] \
     || fallback "В сборке не найден каталог AppIcon."

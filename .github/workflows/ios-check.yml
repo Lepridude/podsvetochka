@@ -18,3 +18,11 @@ jobs:
           xcodebuild -quiet -project Luma.xcodeproj -scheme Luma -configuration Debug -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
       - name: Controller scenarios
         run: bash Tests/run.sh
+      - name: Verify local Xcode signing settings using a placeholder
+        run: |
+          printf 'DEVELOPMENT_TEAM = ABCDE12345\nPRODUCT_BUNDLE_IDENTIFIER = example.test.luma\n' > LocalSigning.xcconfig
+          for config in Debug Release; do
+            xcodebuild -project Luma.xcodeproj -scheme Luma -configuration "$config" -destination 'generic/platform=iOS' -showBuildSettings > "$RUNNER_TEMP/settings"
+            grep ' DEVELOPMENT_TEAM = ABCDE12345$' "$RUNNER_TEMP/settings"
+            grep ' PRODUCT_BUNDLE_IDENTIFIER = example.test.luma$' "$RUNNER_TEMP/settings"
+          done
