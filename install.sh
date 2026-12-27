@@ -20,7 +20,7 @@ read_setting() {
     tr ';' '\n' < "$1" | sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*\"?([A-Za-z0-9._-]+)\"?[[:space:]]*$/\\1/p" | sed -n '1p'
 }
 # Prefer an explicit choice in Xcode. Keep both values from the same checkout.
-paths=("$PWD" "$HOME/Desktop/Luma-033" "$HOME/Desktop/Luma-032" "$HOME/Desktop/Luma-031"
+paths=("$PWD" "$HOME/Desktop/Luma-034" "$HOME/Desktop/Luma-033" "$HOME/Desktop/Luma-032" "$HOME/Desktop/Luma-031"
        "$HOME/Desktop/Luma-030" "$HOME/Desktop/podsvetochka" "$HOME/Desktop/Luma-02"
        "$HOME/Downloads/Luma" "$HOME/Desktop/Luma")
 find_signing() {
@@ -77,8 +77,8 @@ if phones.count == 1, let id = phones.first { print(id) }
 ') || fallback "Не удалось получить список устройств."
 [[ -n "$device" ]] || fallback "Подключите один разблокированный iPhone к Mac."
 
-echo "Собираю Luma 0.3.4…"
-build="$PWD/build/Phone-034"
+echo "Собираю Luma 0.3.5…"
+build="$PWD/build/Phone-035"
 xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
     -destination "platform=iOS,id=$device" -derivedDataPath "$build" \
     -allowProvisioningUpdates DEVELOPMENT_TEAM="$team" PRODUCT_BUNDLE_IDENTIFIER="$bundle" build \
@@ -86,7 +86,7 @@ xcrun xcodebuild -quiet -project "$project" -scheme Luma -configuration Debug \
 app="$build/Build/Products/Debug-iphoneos/Luma.app"
 plist() { plutil -extract "$1" raw "$app/Info.plist"; }
 version=$(plist CFBundleShortVersionString) || fallback "Не удалось прочитать версию сборки."
-[[ "$version" == 0.3.4 && "$(plist CFBundleVersion)" == 8 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
+[[ "$version" == 0.3.5 && "$(plist CFBundleVersion)" == 9 && "$(plist CFBundleIdentifier)" == "$bundle" ]] \
     || fallback "Не совпала версия или идентификатор приложения."
 [[ "$(plist CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName)" == AppIcon && -s "$app/Assets.car" ]] \
     || fallback "В сборке не найден каталог AppIcon."

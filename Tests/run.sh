@@ -7,6 +7,6 @@ trap 'rm -f "$tmp/main.swift"; rmdir "$tmp"' EXIT
 {
     cat Tests/Doubles.swift
     sed -n '/^final class Lights:/,/^struct Panel:/p' Luma.swift | sed '$d'
-    cat Tests/Scenarios.swift Tests/Regression.swift
+    cat Tests/Scenarios.swift Tests/Regression.swift Tests/Effects.swift
 } > "$tmp/main.swift"
 swift -swift-version 5 "$tmp/main.swift"
