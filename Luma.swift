@@ -22,7 +22,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private var checks = [UUID:Timer]()
     private var incompatible = Set<UUID>()
     private var targets = [CBPeripheral]()
-    private var packets = [Data]()
+    private var packets = [Frame]()
     private var pending = Set<UUID>()
     private var deadline: Timer?
     private var failed = false
@@ -56,6 +56,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             updateNotice()
             return
         }
+        stopEffect()
         hasSearched = false
         searchRefresh?.invalidate()
         for check in checks.values { check.invalidate() }
@@ -83,6 +84,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             for p in devices where selected.contains(p.identifier) { connect(p) }
             updateNotice()
         } else {
+            stopEffect()
             liveQueue.removeAll()
             commands.removeAll { $0.action != .off }
             // Never resume an unsent power-on or color after suspension.
@@ -193,6 +195,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             attempts[id, default: 0] += 1
         }
         if !busy { progress = "" }
+        if !group.contains(id) { stopEffect() }
         selected.insert(id)
         p.delegate = self
         status[id] = "Автоподключение…"
@@ -206,6 +209,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     }
 
     func toggle(_ p: CBPeripheral) {
+        stopEffect()
         let id = p.identifier
         if !selected.contains(id) && !saved.contains(id) {
             paused.remove(id)
@@ -255,6 +259,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
 
     private func dropChannel(_ p: CBPeripheral) {
         let id = p.identifier
+        if ports[id] != nil { stopEffect() }
         ports[id] = nil
         guard busy, targets.contains(p) else {
             if selected.contains(id) { progress = "" }
@@ -378,13 +383,98 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         updateNotice()
     }
 
+    @Published private(set) var effect: LightEffect?
+    @Published private(set) var effectColors = [LampColor]()
+    @Published var speed: EffectSpeed = .normal
+    private var effectTimer: Timer?
+    private var effectIDs = [UUID]()
+    private var effectMirror = true
+    private var effectTime = 0.0
+    private var blockedTicks = 0
+    private static let interval = 0.2
+    var showingActivity: Bool { busy && currentAction != .effect }
+
+    func startEffect(_ choice: LightEffect, mirror: Bool) {
+        guard foreground, ready, !turningOff else { return }
+        stopEffect()
+        effect = choice
+        effectMirror = mirror
+        effectIDs = devices.map { $0.identifier }.filter { group.contains($0) }
+        effectTime = 0
+        blockedTicks = 0
+        record("Эффект • " + choice.rawValue)
+        renderEffect()
+    }
+
+    func stopEffect() {
+        guard let choice = effect else { return }
+        effectTimer?.invalidate()
+        effectTimer = nil
+        effect = nil
+        effectIDs.removeAll()
+        effectColors.removeAll()
+        progress = ""
+        record("Стоп • " + choice.rawValue)
+    }
+
+    private func renderEffect() {
+        guard let choice = effect else { return }
+        guard foreground, ready, group == Set(effectIDs), !turningOff else {
+            stopEffect()
+            return
+        }
+        let colors = effectIDs.indices.map { choice.sample(time: effectTime, lamp: $0) }
+        // Never enqueue an animation behind manual traffic or a slow link.
+        if !busy && colors != effectColors {
+            let writable = devices.allSatisfy { lamp in
+                guard let port = ports[lamp.identifier] else { return true }
+                return port.properties.contains(.write) || lamp.canSendWriteWithoutResponse
+            }
+            if writable {
+                blockedTicks = 0
+                let data = colors.map { $0.packet(mirror: effectMirror) }
+                let frame = Frame.individual(Dictionary(uniqueKeysWithValues: zip(effectIDs, data)))
+                effectColors = colors
+                begin(Command(frames: [frame], label: choice.rawValue, recipients: group, action: .effect))
+            } else {
+                blockedTicks += 1
+                if blockedTicks >= 20 {
+                    stopEffect()
+                    progress = "Bluetooth занят. Повторите эффект."
+                    record(progress)
+                    return
+                }
+            }
+        }
+        guard effect != nil else { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.effectTime += Self.interval * self.speed.rate
+            self.renderEffect()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        effectTimer = timer
+    }
+
+    private enum Frame {
+        case shared(Data)
+        case individual([UUID: Data])
+
+        func data(for id: UUID) -> Data? {
+            switch self {
+            case .shared(let data): return data
+            case .individual(let values): return values[id]
+            }
+        }
+    }
+
     private enum Action {
-        case on, off, apply, liveColor, liveLevel
-        var isLive: Bool { self == .liveColor || self == .liveLevel }
+        case on, off, apply, liveColor, liveLevel, effect
+        var isLive: Bool { self == .liveColor || self == .liveLevel || self == .effect }
     }
 
     private struct Command {
-        let frames: [[UInt8]]
+        let frames: [Frame]
         let label: String
         let recipients: Set<UUID>
         let action: Action
@@ -425,13 +515,15 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     private func send(_ frames: [[UInt8]], label: String, action: Action) {
         guard !ports.isEmpty, action == .off || (ready && foreground) else { return }
         if turningOff && action != .on && action != .off { return }
-        let command = Command(frames: frames, label: label, recipients: Set(ports.keys), action: action)
+        if action != .liveLevel { stopEffect() }
+        let shared = frames.map { Frame.shared(Data($0)) }
+        let command = Command(frames: shared, label: label, recipients: Set(ports.keys), action: action)
         if action.isLive {
             if busy {
                 // A frame blocked on peripheral capacity hasn't been written to any lamp yet.
                 if waitingForCapacity, currentAction == action, commands.isEmpty,
                    command.recipients == Set(targets.map({ $0.identifier })) {
-                    packets = frames.map { Data($0) }
+                    packets = shared
                 } else if let index = liveQueue.firstIndex(where: { $0.action == action }) {
                     liveQueue[index] = command
                 } else {
@@ -477,7 +569,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         currentLabel = command.label
         currentAction = command.action
         progress = currentAction.isLive ? "Регулировка света…" : currentLabel + "…"
-        packets = command.frames.map { Data($0) }
+        packets = command.frames
         if !currentAction.isLive { record(currentLabel + " • ламп: \(targets.count)") }
         guard !targets.isEmpty, targets.count == recipients.count else { finish(false); return }
         if currentAction == .off {
@@ -492,7 +584,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
     // Power-off is a single packet. Each writable link can take it immediately,
     // even if another link has no buffer space. Never retry a submitted packet.
     private func flushOff() {
-        guard let data = packets.first else { return }
+        guard case let .shared(data)? = packets.first else { finish(false); return }
         for p in targets where blockedOff.contains(p.identifier) {
             guard p.state == .connected, let c = ports[p.identifier] else {
                 blockedOff.remove(p.identifier)
@@ -526,7 +618,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             finish(false)
             return
         }
-        guard let data = packets.first else { finish(true); return }
+        guard let frame = packets.first else { finish(true); return }
         for p in targets {
             guard let c = ports[p.identifier] else { finish(false); return }
             if !c.properties.contains(.write) && !p.canSendWriteWithoutResponse {
@@ -542,7 +634,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         deadline?.invalidate()
         packets.removeFirst()
         for p in targets {
-            guard let c = ports[p.identifier] else { finish(false); return }
+            guard let c = ports[p.identifier], let data = frame.data(for: p.identifier) else { finish(false); return }
             let ack = c.properties.contains(.write)
             if ack { pending.insert(p.identifier) }
             p.writeValue(data, for: c, type: ack ? .withResponse : .withoutResponse)
@@ -598,6 +690,7 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
         pending.removeAll()
         blockedOff.removeAll()
         packets.removeAll()
+        if !ok { stopEffect() }
         if !ok || !foreground { liveQueue.removeAll() }
         if ok, commands.isEmpty, !liveQueue.isEmpty {
             // A lamp can join while a previous write is awaiting its ACK.
@@ -611,12 +704,14 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             liveQueue.removeAll()
         }
         busy = false
-        if ok {
+        if currentAction == .effect && ok {
+            progress = ""
+        } else if ok {
             progress = "Отправлено • \(targets.count) из \(group.count)"
         } else {
             progress = commands.first?.action == .off ? "Прервано для выключения" : "Сбой отправки. Проверьте подключение."
         }
-        record(currentLabel + " • " + progress)
+        if currentAction != .effect || !ok { record(currentLabel + " • " + progress) }
         targets.removeAll()
         // Never replay an on/color request after a link failure or reconnect.
         if !ok { commands.removeAll { $0.action != .off } }
@@ -624,6 +719,76 @@ final class Lights: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeri
             let following = commands.removeFirst()
             begin(following)
         }
+    }
+}
+
+struct LampColor: Equatable {
+    let red, green, blue: UInt8
+
+    init(_ rgb: Int) {
+        red = UInt8((rgb >> 16) & 255)
+        green = UInt8((rgb >> 8) & 255)
+        blue = UInt8(rgb & 255)
+    }
+
+    func blend(to next: LampColor, fraction: Double) -> LampColor {
+        let f = min(1, max(0, fraction))
+        func mix(_ a: UInt8, _ b: UInt8) -> Int {
+            Int((Double(a) + (Double(b) - Double(a)) * f).rounded())
+        }
+        return LampColor((mix(red, next.red) << 16) | (mix(green, next.green) << 8) | mix(blue, next.blue))
+    }
+
+    func packet(mirror: Bool) -> Data {
+        let channels = mirror ? [red, blue, green] : [red, green, blue]
+        return Data([126, 0, 5, 3] + channels + [0, 239])
+    }
+}
+
+enum EffectSpeed: String, CaseIterable {
+    case slow = "Медленно", normal = "Обычно", fast = "Быстро"
+    var rate: Double {
+        switch self {
+        case .slow: return 0.5
+        case .normal: return 1
+        case .fast: return 2
+        }
+    }
+}
+
+enum LightEffect: String, CaseIterable {
+    case newYear = "Новый год", garland = "Гирлянда", snow = "Снегопад"
+    case fire = "Камин", aurora = "Сияние", rainbow = "Радуга"
+
+    var palette: [LampColor] {
+        let colors: [Int]
+        switch self {
+        case .newYear: colors = [0xFF1026, 0xFFB722, 0x00D45A, 0xFFE4A0]
+        case .garland: colors = [0xFF1444, 0x19EC66, 0x387AFF, 0xFFD223, 0xDE37FF]
+        case .snow: colors = [0x4176C5, 0xA0E9FF, 0xFFFFFF, 0x76B6FF, 0x466BB9]
+        case .fire: colors = [0xE52B03, 0xFF7D13, 0xEB4004, 0xFFAC32, 0xFF5807, 0xC42702]
+        case .aurora: colors = [0x00EE91, 0x00CADB, 0x4350FF, 0xAB34ED, 0x1257CA]
+        case .rainbow: colors = [0xFF1010, 0xFF8000, 0xFFED00, 0x05FF36, 0x00D9FF, 0x2D3CFF, 0xCE00FE]
+        }
+        return colors.map(LampColor.init)
+    }
+
+    // All lamps sample the same clock. Only the garland and snow shift by lamp.
+    func sample(time: Double, lamp: Int) -> LampColor {
+        let colors = palette
+        let position: Double
+        switch self {
+        case .newYear: position = time / 1.6
+        case .garland: position = time / 1.2 + Double(lamp)
+        case .snow: position = time / 1.4 + Double(lamp) * 1.7
+        case .fire: position = time / 0.8
+        case .aurora: position = time / 3.6
+        case .rainbow: position = time / 2.0
+        }
+        let index = Int(position) % colors.count
+        if self == .newYear || self == .garland { return colors[index] }
+        let f = position - floor(position)
+        return colors[index].blend(to: colors[(index + 1) % colors.count], fraction: f * f * (3 - 2 * f))
     }
 }
 
@@ -757,6 +922,7 @@ struct Panel: View {
                     HStack(spacing: 10) {
                         ForEach(presets) { preset in
                             Button {
+                                lights.stopEffect()
                                 hue = preset.hue
                                 saturation = preset.saturation
                                 level = preset.level
@@ -792,10 +958,12 @@ struct Panel: View {
     private var controls: some View {
         VStack(spacing: 10) {
             HStack {
-                if lights.busy || (!lights.ready && !lights.group.isEmpty) {
+                if lights.showingActivity || (!lights.ready && !lights.group.isEmpty) {
                     ProgressView().controlSize(.small)
                 }
-                if lights.busy || !lights.progress.isEmpty {
+                if let active = lights.effect {
+                    Label(active.rawValue, systemImage: "sparkles")
+                } else if lights.busy || !lights.progress.isEmpty {
                     Text(lights.progress)
                 } else if lights.group.isEmpty {
                     if !lights.bluetoothReady {
@@ -837,11 +1005,78 @@ struct Panel: View {
         }
     }
 
-    private var palette: some View {
-        Section {
+    private func displayColor(_ shade: LampColor) -> Color {
+        Color(red: Double(shade.red) / 255, green: Double(shade.green) / 255, blue: Double(shade.blue) / 255)
+    }
+
+    @ViewBuilder private var preview: some View {
+        if !lights.effectColors.isEmpty {
+            HStack(spacing: 2) {
+                ForEach(Array(lights.effectColors.enumerated()), id: \.offset) { _, shade in
+                    displayColor(shade)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        } else {
             RoundedRectangle(cornerRadius: 14)
                 .fill(RadialGradient(colors: [tint, tint.opacity(0.16)], center: .center, startRadius: 3, endRadius: 205))
-                .opacity(0.18 + level/125).frame(height: 52)
+                .opacity(0.18 + level/125)
+        }
+    }
+
+    private func effectButton(_ choice: LightEffect) -> some View {
+        let active = lights.effect == choice
+        return Button {
+            if active { lights.stopEffect() }
+            else { lights.startEffect(choice, mirror: mirror) }
+        } label: {
+            VStack(spacing: 7) {
+                LinearGradient(colors: choice.palette.map(displayColor), startPoint: .leading, endPoint: .trailing)
+                    .frame(height: 7).clipShape(Capsule())
+                HStack(spacing: 4) {
+                    Image(systemName: active ? "stop.fill" : "play.fill").font(.caption2)
+                    Text(choice.rawValue).font(.caption.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+            .padding(.horizontal, 7).frame(maxWidth: .infinity, minHeight: 54)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                if active {
+                    RoundedRectangle(cornerRadius: 12).stroke(Color.accentColor, lineWidth: 2)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!lights.ready || lights.turningOff)
+        .accessibilityLabel((active ? "Остановить " : "Запустить ") + choice.rawValue)
+    }
+
+    private var effectsSection: some View {
+        Section {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], spacing: 8) {
+                ForEach(LightEffect.allCases, id: \.self) { choice in
+                    effectButton(choice)
+                }
+            }
+            if lights.effect != nil {
+                Picker("Скорость", selection: $lights.speed) {
+                    ForEach(EffectSpeed.allCases, id: \.self) { speed in
+                        Text(speed.rawValue).tag(speed)
+                    }
+                }
+                .pickerStyle(.segmented)
+                Button { lights.stopEffect() } label: {
+                    Label("Остановить эффект", systemImage: "stop.circle.fill")
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.bordered)
+            }
+        } header: { Text("Эффекты") }
+    }
+
+    private var palette: some View {
+        Section {
+            preview.frame(height: 52)
             spectrum
             VStack {
                 LabeledContent("Насыщенность", value: "\(Int(saturation*100))%")
@@ -856,6 +1091,7 @@ struct Panel: View {
     var body: some View {
         List {
             palette
+            effectsSection
             presetSection
             Section {
                 HStack {
@@ -881,12 +1117,13 @@ struct Panel: View {
                     }
                 }
             } footer: { Text(lights.notice) }
-            .disabled(lights.busy)
+            .disabled(lights.showingActivity)
             Section {
                 Toggle("Зеркальная палитра", isOn: $mirror)
+                    .onChange(of: mirror) { _ in lights.stopEffect() }
             }
             DisclosureGroup("Журнал Bluetooth") {
-                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.4"))
+                Text("Версия " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.3.5"))
                     .font(.caption).foregroundStyle(.secondary)
                 if lights.log.isEmpty {
                     Text("Пока нет событий").foregroundStyle(.secondary)
